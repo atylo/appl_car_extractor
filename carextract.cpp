@@ -1,25 +1,4 @@
-// carextract.cpp  (v2 -- fixes the "short value: 950" failure)
-//
-// Two fixes from the previous version:
-//
-// 1. ENDIANNESS: reverted to big-endian for ALL fields, including the
-//    content-level ones (KEYFORMAT, csiheader, FACETKEYS attributes).
-//    This is not a guess -- it's what carinspect.cpp already proved: your
-//    real file's BOMHeader only decodes sensibly under big-endian. Apple's
-//    BOM/CAR serialization is big-endian throughout; that's a property of
-//    the file format, not of the CPU architecture of the device that
-//    produced it, so "it's an iOS file" doesn't imply little-endian.
-//
-// 2. KEY/VALUE ASSIGNMENT: the previous version assumed index0 = key
-//    block, index1 = value block. If that assumption were backwards, every
-//    single entry would fail exactly the way yours did (100% "short
-//    value"), because a key (a small, fixed-size token array) would then
-//    be getting read into the "value" slot, and a key is always well
-//    under the 184-byte minimum a real value needs. Rather than guess
-//    which field is which a second time, walkTree() now compares the two
-//    blocks' sizes and assigns the SMALLER one as the key automatically --
-//    a value is always at least a 184-byte header, a key never is, so this
-//    self-corrects regardless of which internal field means what.
+// carextract.cpp
 //
 // Build (MinGW64/MSYS2) -- now also links in Apple's real LZFSE decoder
 // (vendored unmodified from https://github.com/lzfse/lzfse, downloaded
