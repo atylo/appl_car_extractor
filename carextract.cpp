@@ -1,24 +1,32 @@
 // carextract.cpp
 //
-// Build (MinGW64/MSYS2) -- now also links in Apple's real LZFSE decoder
-// (vendored unmodified from https://github.com/lzfse/lzfse, downloaded
-// directly as raw files, not retyped from memory) to handle
-// compressionType == lzfse. IMPORTANT: the .c files must be compiled with
-// gcc, NOT g++ -- g++ applies C++ rules even to .c files by default, and
-// this code uses `goto` patterns that are legal C but not legal C++
-// (verified: this exact two-step sequence built and linked cleanly here):
+// Extracts images, raw data (PDF/text/binary), and JPEG/HEIF assets from
+// an Apple compiled asset catalog (Assets.car). Two format layers are
+// involved: the outer BOM container (proven big-endian) holds named,
+// tree-indexed blocks; the CAR-specific content inside those blocks
+// (KEYFORMAT, FACETKEYS, csiheader, rendition data) is a separate,
+// little-endian layer built on top. Struct layouts and enum values are
+// cross-checked against blog.timac.org's CAR format writeup and the
+// iineva/bom Go reference implementation.
 //
-//   gcc -c lzfse_src/lzfse_decode.c -o lzfse_decode.o
-//   gcc -c lzfse_src/lzfse_decode_base.c -o lzfse_decode_base.o
-//   gcc -c lzfse_src/lzfse_fse.c -o lzfse_fse.o
-//   gcc -c lzfse_src/lzvn_decode_base.c -o lzvn_decode_base.o
-//   g++ -std=c++17 -O2 -c carextract.cpp -Ilzfse_src -o carextract.o
-//   g++ -std=c++17 -O2 -o carextract.exe carextract.o lzfse_decode.o lzfse_decode_base.o lzfse_fse.o lzvn_decode_base.o
-//
-//   (older GCC with <filesystem> link errors: add -lstdc++fs to the final link)
-//
-// Usage:
-//   carextract.exe Assets.car output_folder
+// Supported:
+//   - Raw Data / JPEG / HEIF renditions: dumped verbatim
+//   - Uncompressed, LZFSE-, LZVN-, and zip-compressed ARGB/GA8 pixel
+//     renditions (both the simple and row-sliced CUIThemePixelRendition
+//     layouts), decoded to PNG via stb_image_write (public domain,
+//     single header, vendored from https://github.com/nothings/stb)
+//   - LZFSE decoding uses Apple's own unmodified open-source decoder,
+//     vendored from https://github.com/lzfse/lzfse. LZVN decoding uses a
+//     thin wrapper (lzvn_decode_buffer.c) around the low-level lzvn_decode()
+//     from that same repo -- Apple's public API only exposes one-shot LZFSE
+//     decoding, not standalone LZVN, so this wrapper calls the internal
+//     function using the exact calling convention found in LZFSE's own
+//     LZVN sub-block handling code. Zip decoding uses miniz's standalone
+//     tinfl (inflate-only) module, vendored from
+//     https://github.com/richgel999/miniz
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "extra_src/stb_image_write.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -32,9 +40,122 @@
 #include <filesystem>
 extern "C" {
 #include "lzfse_src/lzfse.h"
+#include "lzfse_src/lzvn_decode_buffer.h"
+#include "miniz_src/zip_decode_buffer.h"
 }
 
 namespace fs = std::filesystem;
+
+// ---------- CAR/asset-layer enums --------------------------------------
+// Names and values from Apple's CoreUI private framework, as documented
+// publicly by blog.timac.org and the iineva/bom reference implementation.
+
+enum class RenditionAttributeType : uint32_t {
+    ThemeLook = 0, Element = 1, Part = 2, Size = 3, Direction = 4,
+    Placeholder = 5, Value = 6, ThemeAppearance = 7, Dimension1 = 8,
+    Dimension2 = 9, State = 10, Layer = 11, Scale = 12, Unknown13 = 13,
+    PresentationState = 14, Idiom = 15, Subtype = 16, Identifier = 17,
+    PreviousValue = 18, PreviousState = 19, HorizontalSizeClass = 20,
+    VerticalSizeClass = 21, MemoryLevelClass = 22, GraphicsFeatureSetClass = 23,
+    DisplayGamut = 24, DeploymentTarget = 25,
+};
+
+// Layout type values and names verified against real CoreUI disassembly
+// (dbg.re's "A Deep Dive into Apple's .car File Format", Jan 2026) --
+// replaces an earlier version of this enum that was reconstructed from
+// public writeups without binary confirmation and got several values
+// wrong. Two corrections worth calling out: layout 12 ("Unknown(0xc)" in
+// earlier debug output) is just OnePartScale, an entirely ordinary basic
+// image layout -- not mysterious. And there is NO real "InternalReference"
+// layout value -- per dbg.re, layout 1003/0x3EB doesn't exist in CoreUI's
+// own dispatch table at all; internal links are instead signaled by TLV
+// type 1010 inside a normal rendition's TLV section, a fact this tool
+// doesn't act on yet.
+enum class RenditionLayoutType : uint16_t {
+    OnePartFixedSize = 10, OnePartTile = 11, OnePartScale = 12,
+    ThreePartHTile = 20, ThreePartHScale = 21, ThreePartHUniform = 22,
+    ThreePartVTile = 23, ThreePartVScale = 24, ThreePartVUniform = 25,
+    NinePartTile = 30, NinePartScale = 31, NinePartHT_VT = 32,
+    NinePartHT_VS = 33, NinePartHS_VT = 34,
+    Data = 1000, ExternalLink = 1001, LayerStack = 1002,
+    // dbg.re's article says 1003 has no entry in CoreUI's internal
+    // gRenditionTypes dispatch table -- but their own live demo tool
+    // (and every real file we've examined this session) both show layout
+    // 0x3EB in practice, always paired with a TLV type 1010 (InternalLink)
+    // entry and zero rendition-data bytes, and the demo explicitly labels
+    // it "InternalReference". Restoring this label: the value is real and
+    // meaningful in files even if it isn't a distinct dispatch-table class.
+    InternalReference = 1003,
+    PackedImage = 1004, NamedContent = 1005, ThinningPlaceholder = 1006,
+    Texture = 1007, TextureImage = 1008, Color = 1009,
+    MultisizeImageSet = 1010, LayerReference = 1011,
+    ContentRendition = 1012, RecognitionObject = 1013,
+};
+
+static std::string layoutName(uint16_t v) {
+    switch ((RenditionLayoutType)v) {
+        case RenditionLayoutType::OnePartFixedSize:   return "OnePartFixedSize";
+        case RenditionLayoutType::OnePartTile:        return "OnePartTile";
+        case RenditionLayoutType::OnePartScale:       return "OnePartScale";
+        case RenditionLayoutType::ThreePartHTile:     return "ThreePartHTile";
+        case RenditionLayoutType::ThreePartHScale:    return "ThreePartHScale";
+        case RenditionLayoutType::ThreePartHUniform:  return "ThreePartHUniform";
+        case RenditionLayoutType::ThreePartVTile:     return "ThreePartVTile";
+        case RenditionLayoutType::ThreePartVScale:    return "ThreePartVScale";
+        case RenditionLayoutType::ThreePartVUniform:  return "ThreePartVUniform";
+        case RenditionLayoutType::NinePartTile:       return "NinePartTile";
+        case RenditionLayoutType::NinePartScale:      return "NinePartScale";
+        case RenditionLayoutType::NinePartHT_VT:      return "NinePartHT_VT";
+        case RenditionLayoutType::NinePartHT_VS:      return "NinePartHT_VS";
+        case RenditionLayoutType::NinePartHS_VT:      return "NinePartHS_VT";
+        case RenditionLayoutType::Data:               return "Data";
+        case RenditionLayoutType::ExternalLink:       return "ExternalLink";
+        case RenditionLayoutType::LayerStack:         return "LayerStack";
+        case RenditionLayoutType::InternalReference:  return "InternalReference";
+        case RenditionLayoutType::PackedImage:        return "PackedImage";
+        case RenditionLayoutType::NamedContent:       return "NamedContent";
+        case RenditionLayoutType::ThinningPlaceholder:return "ThinningPlaceholder";
+        case RenditionLayoutType::Texture:            return "Texture";
+        case RenditionLayoutType::TextureImage:       return "TextureImage";
+        case RenditionLayoutType::Color:              return "Color";
+        case RenditionLayoutType::MultisizeImageSet:  return "MultisizeImageSet";
+        case RenditionLayoutType::LayerReference:     return "LayerReference";
+        case RenditionLayoutType::ContentRendition:   return "ContentRendition";
+        case RenditionLayoutType::RecognitionObject:  return "RecognitionObject";
+        default: { char buf[32]; snprintf(buf, sizeof(buf), "Unknown(0x%x)", v); return buf; }
+    }
+}
+
+// Compression type values verified against real CoreUI disassembly (same
+// dbg.re source as above). Values 9-11 replace an earlier version of this
+// enum based on the iineva/bom Go project's independent (and apparently
+// incorrect past 8) reverse-engineering -- dbg.re's table comes directly
+// from reading CUIConvertCompressionTypeToString's string table in the
+// binary, so it's treated as more authoritative where the two disagree.
+enum class RenditionCompressionType : uint32_t {
+    Uncompressed = 0, RLE = 1, Zip = 2, LZVN = 3, LZFSE = 4,
+    JPEGLZFSE = 5, Blurred = 6, ASTC = 7, PaletteImg = 8,
+    HEVC = 9, DeepMapLZFSE = 10, DeepMap2 = 11, DXTC = 12,
+};
+
+static std::string compressionName(uint32_t v) {
+    switch ((RenditionCompressionType)v) {
+        case RenditionCompressionType::Uncompressed:  return "uncompressed";
+        case RenditionCompressionType::RLE:           return "rle";
+        case RenditionCompressionType::Zip:           return "zip";
+        case RenditionCompressionType::LZVN:          return "lzvn";
+        case RenditionCompressionType::LZFSE:         return "lzfse";
+        case RenditionCompressionType::JPEGLZFSE:     return "jpeg_lzfse";
+        case RenditionCompressionType::Blurred:       return "blurred";
+        case RenditionCompressionType::ASTC:          return "astc";
+        case RenditionCompressionType::PaletteImg:    return "palette_img";
+        case RenditionCompressionType::HEVC:          return "hevc";
+        case RenditionCompressionType::DeepMapLZFSE:  return "deepmap-lzfse";
+        case RenditionCompressionType::DeepMap2:      return "deepmap2";
+        case RenditionCompressionType::DXTC:          return "dxtc";
+        default: { char buf[32]; snprintf(buf, sizeof(buf), "unrecognized(%u)", v); return buf; }
+    }
+}
 
 #pragma pack(push, 1)
 struct BOMHeader {
@@ -89,12 +210,9 @@ static uint16_t rd16(size_t off) {
     return be16(v);
 }
 
-// The outer BOM container (header, block table, tree/paths navigation) is
-// proven big-endian -- keep using be32/be16/rd32/rd16 for that. But the
-// CAR-specific CONTENT inside those blocks (KEYFORMAT, FACETKEYS,
-// rendition keys, csiheader) is a separate, newer layer that turns out to
-// be little-endian -- confirmed by KEYFORMAT's maxTokens only making sense
-// (11, not 184 million) read that way. Use these for content fields only.
+// Container-level fields (above) are big-endian. CAR-specific content
+// fields (KEYFORMAT, FACETKEYS, csiheader, rendition keys) are a separate,
+// little-endian layer -- use these for content fields only.
 static uint32_t le32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -155,10 +273,9 @@ static std::vector<KV> walkTree(uint32_t treeBlockIndex) {
                 dataB.assign(g_data.begin() + p.address, g_data.begin() + p.address + p.length);
             }
 
-            // Self-correcting key/value assignment: a key is always small
-            // (fixed-size token array, or a short name string); a value is
-            // always at least a 184-byte csiheader plus data. Whichever
-            // block is smaller is the key.
+            // A key is always small (fixed-size token array or a short
+            // name string); a value is always at least a 184-byte
+            // csiheader plus data. The smaller block is the key.
             KV kv;
             if (dataA.size() <= dataB.size()) { kv.key = std::move(dataA); kv.value = std::move(dataB); }
             else                               { kv.key = std::move(dataB); kv.value = std::move(dataA); }
@@ -170,83 +287,14 @@ static std::vector<KV> walkTree(uint32_t treeBlockIndex) {
     return result;
 }
 
-// ---------- CRC32 / Adler32 for a hand-rolled PNG writer (no zlib dep) ----------
-static uint32_t crcTable[256];
-static void initCrc() {
-    for (uint32_t n = 0; n < 256; n++) {
-        uint32_t c = n;
-        for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        crcTable[n] = c;
-    }
-}
-static uint32_t crc32calc(const uint8_t* data, size_t len) {
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) c = crcTable[(c ^ data[i]) & 0xFF] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
-}
-static uint32_t adler32calc(const uint8_t* data, size_t len) {
-    uint32_t a = 1, b = 0;
-    for (size_t i = 0; i < len; i++) { a = (a + data[i]) % 65521; b = (b + a) % 65521; }
-    return (b << 16) | a;
-}
-static void putBE32(std::vector<uint8_t>& out, uint32_t v) {
-    out.push_back((v >> 24) & 0xFF); out.push_back((v >> 16) & 0xFF);
-    out.push_back((v >> 8) & 0xFF);  out.push_back(v & 0xFF);
-}
-static void writeChunk(std::vector<uint8_t>& out, const char* type, const std::vector<uint8_t>& data) {
-    putBE32(out, (uint32_t)data.size());
-    size_t typeStart = out.size();
-    out.insert(out.end(), type, type + 4);
-    out.insert(out.end(), data.begin(), data.end());
-    uint32_t c = crc32calc(out.data() + typeStart, 4 + data.size());
-    putBE32(out, c);
-}
-
 // colorType 6 = RGBA (channels=4), colorType 4 = Gray+Alpha (channels=2)
-static bool writePNG(const std::string& path, uint32_t w, uint32_t h, uint8_t colorType,
-                      uint8_t channels, const std::vector<uint8_t>& pixels) {
+// -- kept as stb_image_write only knows "N channels", not PNG color types,
+// so channels alone is enough to pick RGBA vs gray+alpha.
+static bool writePNG(const std::string& path, uint32_t w, uint32_t h,
+                      uint8_t /*colorType*/, uint8_t channels, const std::vector<uint8_t>& pixels) {
     if (w == 0 || h == 0) return false;
-    std::vector<uint8_t> raw;
-    size_t stride = (size_t)w * channels;
-    raw.reserve(h * (1 + stride));
-    for (uint32_t y = 0; y < h; y++) {
-        raw.push_back(0); // filter type: none
-        raw.insert(raw.end(), pixels.begin() + y * stride, pixels.begin() + y * stride + stride);
-    }
-
-    std::vector<uint8_t> zdata;
-    zdata.push_back(0x78); zdata.push_back(0x01); // zlib header
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        size_t chunk = std::min<size_t>(65535, raw.size() - pos);
-        bool last = (pos + chunk >= raw.size());
-        zdata.push_back(last ? 1 : 0);
-        uint16_t len = (uint16_t)chunk, nlen = (uint16_t)~len;
-        zdata.push_back(len & 0xFF); zdata.push_back((len >> 8) & 0xFF);
-        zdata.push_back(nlen & 0xFF); zdata.push_back((nlen >> 8) & 0xFF);
-        zdata.insert(zdata.end(), raw.begin() + pos, raw.begin() + pos + chunk);
-        pos += chunk;
-    }
-    uint32_t ad = adler32calc(raw.data(), raw.size());
-    putBE32(zdata, ad);
-
-    std::vector<uint8_t> out;
-    static const uint8_t sig[8] = {0x89,'P','N','G','\r','\n',0x1A,'\n'};
-    out.insert(out.end(), sig, sig + 8);
-
-    std::vector<uint8_t> ihdr;
-    putBE32(ihdr, w); putBE32(ihdr, h);
-    ihdr.push_back(8);          // bit depth
-    ihdr.push_back(colorType);
-    ihdr.push_back(0); ihdr.push_back(0); ihdr.push_back(0);
-    writeChunk(out, "IHDR", ihdr);
-    writeChunk(out, "IDAT", zdata);
-    writeChunk(out, "IEND", {});
-
-    std::ofstream f(path, std::ios::binary);
-    if (!f) return false;
-    f.write((char*)out.data(), out.size());
-    return true;
+    return stbi_write_png(path.c_str(), (int)w, (int)h, (int)channels,
+                           pixels.data(), (int)(w * channels)) != 0;
 }
 
 static std::string sanitize(std::string s) {
@@ -255,13 +303,27 @@ static std::string sanitize(std::string s) {
     return s;
 }
 
+// Dispatches to the right decoder based on compressionType. Only
+// Dispatches to the right decoder based on compressionType. Only
+// uncompressed (handled by the caller directly) plus LZFSE, LZVN, and zip
+// are implemented -- callers should already have rejected anything else.
+static size_t decodeCompressed(uint32_t compressionType, uint8_t* dst, size_t dstSize,
+                                const uint8_t* src, size_t srcSize) {
+    if (compressionType == (uint32_t)RenditionCompressionType::LZFSE)
+        return lzfse_decode_buffer(dst, dstSize, src, srcSize, nullptr);
+    if (compressionType == (uint32_t)RenditionCompressionType::LZVN)
+        return car_lzvn_decode_buffer(dst, dstSize, src, srcSize);
+    if (compressionType == (uint32_t)RenditionCompressionType::Zip)
+        return car_zip_decode_buffer(dst, dstSize, src, srcSize);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "usage: " << argv[0] << " <Assets.car> <output_dir>\n";
         return 1;
     }
 
-    initCrc();
     std::string outDir = argv[2];
 
     try {
@@ -342,7 +404,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    enum { ATTR_SCALE = 12, ATTR_IDIOM = 15, ATTR_IDENTIFIER = 17 };
+    using RAT = RenditionAttributeType;
 
     // KEYFORMAT: tag(4) version(4) maxTokenCount(4) tokens[maxTokenCount](4 each)
     size_t kfAddr = g_blocks[named["KEYFORMAT"]].address;
@@ -366,7 +428,7 @@ int main(int argc, char** argv) {
             for (uint16_t a = 0; a < numAttrs && off + 4 <= kv.value.size(); a++) {
                 uint16_t aname = le16(kv.value.data() + off);
                 uint16_t aval  = le16(kv.value.data() + off + 2);
-                if (aname == ATTR_IDENTIFIER) identifier = aval;
+                if (aname == (uint16_t)RAT::Identifier) identifier = aval;
                 off += 4;
             }
             facetNames[identifier] = name;
@@ -381,37 +443,86 @@ int main(int argc, char** argv) {
                   << " value size=" << renditions[0].value.size() << "\n";
     }
 
+    std::ofstream manifest(outDir + "/manifest.txt");
+    manifest << "Index\tName\tOriginalFilename\tWidth\tHeight\tScale\tPixelFormat\tLayout\tCompression\tStatus\n";
+
     int extracted = 0, skipped = 0;
     std::map<std::string, int> skipReasons;
     std::map<std::string, int> nameCounts;
     int debugCount = 0;
+    int entryIndex = 0;
 
     for (auto& kv : renditions) {
+        entryIndex++;
         uint16_t identifier = 0, scale = 100, idiom = 0;
+        uint32_t width = 0, height = 0, scaleFactor = 0;
+        uint16_t layout = 0;
+        char pixFmt[5] = {0, 0, 0, 0, 0};
+        std::string csimetaName, compressionStr = "-";
+
         size_t need = tokens.size() * 2;
-        if (kv.key.size() < need) { skipped++; skipReasons["short key"]++; continue; }
+        if (kv.key.size() < need) {
+            skipped++; skipReasons["short key"]++;
+            manifest << entryIndex << "\t?\t?\t0\t0\t0\t?\t?\t-\tSKIPPED: short key\n";
+            continue;
+        }
         for (size_t i = 0; i < tokens.size(); i++) {
             uint16_t val = le16(kv.key.data() + i * 2);
-            if (tokens[i] == ATTR_IDENTIFIER) identifier = val;
-            else if (tokens[i] == ATTR_SCALE) scale = val;
-            else if (tokens[i] == ATTR_IDIOM) idiom = val;
+            if (tokens[i] == (uint32_t)RAT::Identifier) identifier = val;
+            else if (tokens[i] == (uint32_t)RAT::Scale) scale = val;
+            else if (tokens[i] == (uint32_t)RAT::Idiom) idiom = val;
         }
         std::string baseName = facetNames.count(identifier) ? facetNames[identifier]
                                                               : ("asset_" + std::to_string(identifier));
         baseName = sanitize(baseName);
 
-        if (kv.value.size() < 184) { skipped++; skipReasons["short value"]++; continue; }
+        // Logs one manifest.txt line per entry regardless of outcome, so
+        // the full catalog contents are visible even for entries we can't
+        // decode -- name, dimensions, format, and compression are all
+        // known from the header alone, independent of whether the pixel
+        // data itself is something we can unpack.
+        auto skipEntry = [&](const std::string& reason) {
+            skipped++; skipReasons[reason]++;
+            manifest << entryIndex << "\t" << baseName << "\t" << csimetaName << "\t"
+                      << width << "\t" << height << "\t" << scaleFactor << "\t"
+                      << pixFmt << "\t" << layoutName(layout) << "\t" << compressionStr
+                      << "\tSKIPPED: " << reason << "\n";
+        };
+        auto extractEntry = [&](const std::string& path) {
+            extracted++;
+            manifest << entryIndex << "\t" << baseName << "\t" << csimetaName << "\t"
+                      << width << "\t" << height << "\t" << scaleFactor << "\t"
+                      << pixFmt << "\t" << layoutName(layout) << "\t" << compressionStr
+                      << "\tEXTRACTED: " << path << "\n";
+        };
+
+        if (kv.value.size() < 184) { skipEntry("short value"); continue; }
         const uint8_t* v = kv.value.data();
 
-        uint32_t width       = le32(v + 12);
-        uint32_t height      = le32(v + 16);
-        uint32_t scaleFactor = le32(v + 20);
-        char pixFmt[5] = {0};
+        width       = le32(v + 12);
+        height      = le32(v + 16);
+        scaleFactor = le32(v + 20);
         pixFmt[0] = v[27]; pixFmt[1] = v[26]; pixFmt[2] = v[25]; pixFmt[3] = v[24]; // stored byte-reversed
         bool zeroFmt = (v[24]==0 && v[25]==0 && v[26]==0 && v[27]==0);
-        uint16_t layout = le16(v + 36);
+        layout = le16(v + 36);
         uint32_t tvlLength    = le32(v + 168);
+        // dbg.re's article names offset 172 "bitmapCount" and describes a
+        // formula for locating Color rendition data that implies it can
+        // affect layout. Our existing 184+tvlLength offset math has held
+        // exactly (184+tvl+renditionLen == valueSize) for every single
+        // entry examined this whole session with zero exceptions, so it's
+        // not being changed on the strength of one prose-translated
+        // formula for an untested rendition type -- but surfacing this
+        // field for visibility in case it turns out relevant later.
+        uint32_t bitmapCount  = le32(v + 172);
         uint32_t renditionLen = le32(v + 180);
+
+        // csimetadata.Name: 128 bytes at offset 40 (csiheader's 32-byte
+        // fixed prefix + modtime[4] + layout[2] + zero[2]) -- the original
+        // source filename, preserved regardless of how the pixel data
+        // ends up compressed. Confirmed against a real hex dump: a
+        // "label_args.png" entry decoded exactly at this offset.
+        csimetaName = std::string((const char*)(v + 40), strnlen((const char*)(v + 40), 128));
 
         size_t renditionStart = 184 + tvlLength;
 
@@ -422,6 +533,8 @@ int main(int argc, char** argv) {
                       << " scaleFactor=" << scaleFactor
                       << " pixFmt='" << pixFmt << "'"
                       << " layout=0x" << std::hex << layout << std::dec
+                      << " (" << layoutName(layout) << ")"
+                      << " name='" << csimetaName << "'"
                       << " tvlLength=" << tvlLength
                       << " renditionLen=" << renditionLen
                       << " renditionStart=" << renditionStart
@@ -430,7 +543,7 @@ int main(int argc, char** argv) {
         }
 
         if (renditionStart + renditionLen > kv.value.size()) {
-            skipped++; skipReasons["truncated rendition data"]++; continue;
+            skipEntry("truncated rendition data"); continue;
         }
         const uint8_t* rdata = v + renditionStart;
 
@@ -446,42 +559,62 @@ int main(int argc, char** argv) {
         };
 
         if (strcmp(pixFmt, "DATA") == 0) {
-            if (renditionLen < 12) { skipped++; skipReasons["short RAWD"]++; continue; }
+            if (renditionLen < 12) { skipEntry("short RAWD"); continue; }
             uint32_t rawLen = le32(rdata + 8);
-            if (12 + rawLen > renditionLen) { skipped++; skipReasons["RAWD length mismatch"]++; continue; }
-            std::ofstream out(uniqueName("dat"), std::ios::binary);
+            if (12 + rawLen > renditionLen) { skipEntry("RAWD length mismatch"); continue; }
+            std::string outPath = uniqueName("dat");
+            std::ofstream out(outPath, std::ios::binary);
             out.write((const char*)rdata + 12, rawLen);
-            extracted++;
+            extractEntry(outPath);
         }
         else if (strcmp(pixFmt, "JPEG") == 0 || strcmp(pixFmt, "HEIF") == 0) {
-            if (renditionLen < 12) { skipped++; skipReasons["short RAWD"]++; continue; }
+            if (renditionLen < 12) { skipEntry("short RAWD"); continue; }
             uint32_t rawLen = le32(rdata + 8);
-            if (12 + rawLen > renditionLen) { skipped++; skipReasons["RAWD length mismatch"]++; continue; }
+            if (12 + rawLen > renditionLen) { skipEntry("RAWD length mismatch"); continue; }
             std::string ext = (strcmp(pixFmt, "JPEG") == 0) ? "jpg" : "heic";
-            std::ofstream out(uniqueName(ext), std::ios::binary);
+            std::string outPath = uniqueName(ext);
+            std::ofstream out(outPath, std::ios::binary);
             out.write((const char*)rdata + 12, rawLen);
-            extracted++;
+            extractEntry(outPath);
         }
-        else if (zeroFmt && layout == 0x3F1) {
-            skipped++; skipReasons["color rendition (not extracted as image)"]++;
+        else if (zeroFmt && layout == (uint16_t)RenditionLayoutType::Color) {
+            skipEntry("color rendition (not extracted as image)");
+        }
+        else if (zeroFmt) {
+            // pixelFormat==0 but layout isn't Color -- this is a genuinely
+            // different struct (e.g. MultisizeImage is just an
+            // idiom/scale/index reference, not pixel data at all).
+            // Reading it as if it were a CUIThemePixelRendition would
+            // misinterpret unrelated bytes as a fake "compressionType" --
+            // confirmed on a real catalog where this produced a bogus
+            // "compressed(rle)" reading for MultisizeImage entries that
+            // have nothing to do with rle at all. Label honestly instead.
+            skipEntry("layout=" + layoutName(layout) + " (not a pixel rendition, not implemented)");
         }
         else {
-            if (renditionLen < 16) { skipped++; skipReasons["short CELM"]++; continue; }
-            uint32_t celmVersion = le32(rdata + 4);
+            if (renditionLen < 16) { skipEntry("short CELM"); continue; }
+            // CUIThemePixelRendition per dbg.re's CoreUI disassembly:
+            //   tag(4) + flags(4) + compressionType(4) + rawDataLength(4) + rawData[]
+            // "flags" (offset 4) is a bitfield (bit 1 = vector-sourced
+            // asset), NOT a version number -- an earlier version of this
+            // tool wrongly treated it as one and branched pixel-layout on
+            // it. What actually determines whether rawData is
+            // KCBC-chunked is compressionType: only LZVN(3) and LZFSE(4)
+            // are chunked; everything else (uncompressed, zip, ...) is one
+            // contiguous blob of rawDataLength bytes.
+            uint32_t flags = le32(rdata + 4);
             uint32_t compressionType = le32(rdata + 8);
             uint32_t rawLenField = le32(rdata + 12);
+            compressionStr = compressionName(compressionType);
+            (void)flags;
 
-            // Everything except uncompressed and lzfse still isn't
-            // implemented (rle/zip/lzvn/palette-img/astc/etc. -- rle and
-            // palette-img in particular have no known public reference,
-            // and zip would need a real inflate implementation we haven't
-            // added). lzfse is handled below for both the simple version
-            // 0/2 layout and the row-sliced version 1/3 layout (each row
-            // is independently lzfse-compressed and decoded separately).
-            if (compressionType != 0 && compressionType != 4) {
-                static const char* names[] = {"uncompressed","rle","zip","lzvn","lzfse","jpeg_lzfse","blurred","astc","palette_img","deepmap_lzfse"};
-                std::string reason = compressionType < 10 ? names[compressionType] : "unknown";
-                skipped++; skipReasons[std::string("compressed(") + reason + ") - not implemented"]++;
+            // Only uncompressed, lzfse, lzvn, and zip are implemented (see file
+            // header for why the rest aren't).
+            if (compressionType != (uint32_t)RenditionCompressionType::Uncompressed &&
+                compressionType != (uint32_t)RenditionCompressionType::LZFSE &&
+                compressionType != (uint32_t)RenditionCompressionType::LZVN &&
+                compressionType != (uint32_t)RenditionCompressionType::Zip) {
+                skipEntry("compressed(" + compressionStr + ") - not implemented");
                 continue;
             }
 
@@ -489,75 +622,83 @@ int main(int argc, char** argv) {
             const uint8_t* px = nullptr;
             size_t pxLen = 0;
 
-            int bpp = 0; // bytes per pixel, needed to size the lzfse output buffer
+            int bpp = 0; // bytes per pixel, needed to size decode output buffers
             if (strcmp(pixFmt, "ARGB") == 0) bpp = 4;
             else if (strcmp(pixFmt, "GA8 ") == 0 || strcmp(pixFmt, "GA8") == 0) bpp = 2;
 
-            if (celmVersion == 0 || celmVersion == 2) {
-                if (16 + rawLenField > renditionLen) { skipped++; skipReasons["bad pixel data"]++; continue; }
-                if (compressionType == 0) {
-                    px = rdata + 16;
-                    pxLen = rawLenField;
-                } else { // compressionType == 4 (lzfse)
-                    if (bpp == 0 || width == 0 || height == 0) {
-                        skipped++; skipReasons[std::string("lzfse unsupported pixelFormat(") + pixFmt + ")"]++;
-                        continue;
-                    }
-                    // Allocate generous headroom (not the exact tight size) --
-                    // if the true decompressed data includes row padding and
-                    // we only asked for the tight size, lzfse_decode_buffer
-                    // would just fill the buffer and report it as "done",
-                    // silently hiding the padding instead of erroring. Use
-                    // the ACTUAL returned byte count, not a fixed target.
-                    size_t tight = (size_t)width * height * bpp;
-                    size_t headroom = tight + (size_t)height * 64 + 4096;
-                    pixbuf.resize(headroom);
-                    size_t got = lzfse_decode_buffer(pixbuf.data(), headroom, rdata + 16, rawLenField, nullptr);
-                    if (got == 0 || got < tight) {
-                        skipped++; skipReasons["lzfse decode failed or too small"]++;
-                        continue;
-                    }
-                    pixbuf.resize(got);
-                    px = pixbuf.data();
-                    pxLen = pixbuf.size();
-                }
-            } else if (celmVersion == 1 || celmVersion == 3) {
-                if (compressionType == 4 && (bpp == 0 || width == 0)) {
-                    skipped++; skipReasons[std::string("lzfse unsupported pixelFormat(") + pixFmt + ")"]++;
+            if (compressionType == (uint32_t)RenditionCompressionType::LZFSE ||
+                compressionType == (uint32_t)RenditionCompressionType::LZVN) {
+                // KCBC-chunked: rawDataLength is a CHUNK COUNT, confirmed
+                // empirically (this is what every previously-successful
+                // LZFSE extraction this session actually ran through).
+                // dbg.re's article describes rawDataLength as a total byte
+                // length instead -- that claim doesn't hold up against our
+                // own real results, so count-based iteration wins here.
+                // Each chunk is a 20-byte KCBCChunkHeader (magic[4] +
+                // reserved[8] + chunkHeight[4] + compressedSize[4], the
+                // last field corrected to 32 bits per dbg.re, which *is*
+                // independently confirmed -- a 16-bit field would silently
+                // truncate any chunk whose compressed size exceeds 64KB)
+                // followed by compressedSize bytes of that chunk's own
+                // LZFSE/LZVN stream.
+                if (bpp == 0 || width == 0 || height == 0) {
+                    skipEntry(std::string("compressed(") + compressionStr + ") unsupported pixelFormat(" + pixFmt + ")");
                     continue;
                 }
                 size_t cursor = 16;
                 bool ok = true;
                 for (uint32_t r = 0; r < rawLenField; r++) {
                     if (cursor + 20 > renditionLen) { ok = false; break; }
-                    // CUIThemePixelRenditionV3: Arg1 u16, Arg2 u16, Arg3 u32,
-                    // Arg4 u32, Height u32 (scanlines in THIS row-chunk),
-                    // RowDataLen u16, Arg6 u16 -- 20 bytes total.
-                    uint32_t rowHeight  = (uint32_t)rdata[cursor+12] | ((uint32_t)rdata[cursor+13]<<8) | ((uint32_t)rdata[cursor+14]<<16) | ((uint32_t)rdata[cursor+15]<<24);
-                    uint16_t rowDataLen = (uint16_t)(rdata[cursor+16] | (rdata[cursor+17] << 8));
+                    uint32_t chunkHeight = (uint32_t)rdata[cursor+12] | ((uint32_t)rdata[cursor+13]<<8) | ((uint32_t)rdata[cursor+14]<<16) | ((uint32_t)rdata[cursor+15]<<24);
+                    uint32_t compressedSize = (uint32_t)rdata[cursor+16] | ((uint32_t)rdata[cursor+17]<<8) | ((uint32_t)rdata[cursor+18]<<16) | ((uint32_t)rdata[cursor+19]<<24);
                     cursor += 20;
-                    if (cursor + rowDataLen > renditionLen) { ok = false; break; }
-                    if (compressionType == 0) {
-                        pixbuf.insert(pixbuf.end(), rdata + cursor, rdata + cursor + rowDataLen);
-                    } else { // lzfse, per-row
-                        size_t rowTight = (size_t)width * rowHeight * bpp;
-                        size_t rowHeadroom = rowTight + (size_t)rowHeight * 64 + 4096;
-                        std::vector<uint8_t> rowbuf(rowHeadroom);
-                        size_t got = lzfse_decode_buffer(rowbuf.data(), rowHeadroom, rdata + cursor, rowDataLen, nullptr);
-                        if (got == 0 || got < rowTight) { ok = false; break; }
-                        pixbuf.insert(pixbuf.end(), rowbuf.begin(), rowbuf.begin() + got);
-                    }
-                    cursor += rowDataLen;
+                    if (cursor + compressedSize > renditionLen) { ok = false; break; }
+                    size_t chunkTight = (size_t)width * chunkHeight * bpp;
+                    size_t chunkHeadroom = chunkTight + (size_t)chunkHeight * 64 + 4096;
+                    std::vector<uint8_t> chunkBuf(chunkHeadroom);
+                    size_t got = decodeCompressed(compressionType, chunkBuf.data(), chunkHeadroom, rdata + cursor, compressedSize);
+                    if (got == 0 || got < chunkTight) { ok = false; break; }
+                    pixbuf.insert(pixbuf.end(), chunkBuf.begin(), chunkBuf.begin() + got);
+                    cursor += compressedSize;
                 }
-                if (!ok) { skipped++; skipReasons["bad v1/v3 row data"]++; continue; }
+                if (!ok) { skipEntry("bad KCBC chunk data"); continue; }
                 px = pixbuf.data();
                 pxLen = pixbuf.size();
-            } else {
-                skipped++; skipReasons["unsupported CELM version(" + std::to_string(celmVersion) + ")"]++;
-                continue;
+            } else if (compressionType == (uint32_t)RenditionCompressionType::Uncompressed) {
+                if (16 + (size_t)rawLenField > renditionLen) { skipEntry("bad pixel data"); continue; }
+                px = rdata + 16;
+                pxLen = rawLenField;
+            } else { // Zip -- one contiguous deflate/zlib stream, no chunking
+                if (16 + (size_t)rawLenField > renditionLen) { skipEntry("bad pixel data"); continue; }
+                if (bpp == 0 || width == 0 || height == 0) {
+                    skipEntry(std::string("compressed(") + compressionStr + ") unsupported pixelFormat(" + pixFmt + ")");
+                    continue;
+                }
+                size_t tight = (size_t)width * height * bpp;
+                size_t headroom = tight + (size_t)height * 64 + 4096;
+                pixbuf.resize(headroom);
+                int statusZlib = 0, statusRaw = 0;
+                size_t got = car_zip_decode_buffer_diag(pixbuf.data(), headroom, rdata + 16, rawLenField, &statusZlib, &statusRaw);
+                if (got == 0 || got < tight) {
+                    std::cerr << "ZIP DIAG entry '" << baseName << "': rawLenField=" << rawLenField
+                              << " tight=" << tight << " got=" << got
+                              << " statusZlib=" << statusZlib << " statusRaw=" << statusRaw
+                              << " bitmapCount=" << bitmapCount
+                              << " first16bytes=";
+                    for (int i = 0; i < 16 && i < (int)rawLenField; i++) {
+                        char buf[4]; snprintf(buf, sizeof(buf), "%02x ", rdata[16 + i]);
+                        std::cerr << buf;
+                    }
+                    std::cerr << "\n";
+                    skipEntry("compressed(" + compressionStr + ") decode failed or too small");
+                    continue;
+                }
+                pixbuf.resize(got);
+                px = pixbuf.data();
+                pxLen = pixbuf.size();
             }
 
-            if (width == 0 || height == 0) { skipped++; skipReasons["bad pixel data"]++; continue; }
+            if (width == 0 || height == 0) { skipEntry("bad pixel data"); continue; }
 
             // Apple's raw pixel rows aren't always tightly packed -- there
             // can be a few bytes of padding at the end of every row.
@@ -565,25 +706,25 @@ int main(int argc, char** argv) {
             // buffer is than a tightly-packed image would be, and spread
             // that difference evenly across all rows (confirmed necessary
             // by decode_rgb.go's identical "offset" calculation).
-            auto unpackRows = [&](int bpp) -> std::pair<size_t,bool> {
-                size_t tight = (size_t)width * height * bpp;
+            auto unpackRows = [&](int bppLocal) -> std::pair<size_t,bool> {
+                size_t tight = (size_t)width * height * bppLocal;
                 size_t stride;
                 if (pxLen > tight) {
                     size_t extra = pxLen - tight;
-                    size_t offsetPixels = extra / ((size_t)height * bpp);
-                    stride = ((size_t)width + offsetPixels) * bpp;
+                    size_t offsetPixels = extra / ((size_t)height * bppLocal);
+                    stride = ((size_t)width + offsetPixels) * bppLocal;
                 } else if (pxLen == tight) {
-                    stride = (size_t)width * bpp;
+                    stride = (size_t)width * bppLocal;
                 } else {
                     return {0, false}; // not even enough data for a tight image
                 }
-                if ((size_t)(height - 1) * stride + (size_t)width * bpp > pxLen) return {0, false};
+                if ((size_t)(height - 1) * stride + (size_t)width * bppLocal > pxLen) return {0, false};
                 return {stride, true};
             };
 
             if (strcmp(pixFmt, "ARGB") == 0) {
                 auto [stride, ok2] = unpackRows(4);
-                if (!ok2) { skipped++; skipReasons["ARGB size mismatch"]++; continue; }
+                if (!ok2) { skipEntry("ARGB size mismatch"); continue; }
                 std::vector<uint8_t> rgba((size_t)width * height * 4);
                 for (uint32_t y = 0; y < height; y++) {
                     const uint8_t* row = px + (size_t)y * stride;
@@ -595,26 +736,29 @@ int main(int argc, char** argv) {
                         out[x*4+0] = r; out[x*4+1] = g; out[x*4+2] = b; out[x*4+3] = a;
                     }
                 }
-                if (writePNG(uniqueName("png"), width, height, 6, 4, rgba)) extracted++;
-                else { skipped++; skipReasons["PNG write failed"]++; }
+                std::string outPath = uniqueName("png");
+                if (writePNG(outPath, width, height, 6, 4, rgba)) extractEntry(outPath);
+                else skipEntry("PNG write failed");
             } else if (strcmp(pixFmt, "GA8 ") == 0 || strcmp(pixFmt, "GA8") == 0) {
                 auto [stride, ok2] = unpackRows(2);
-                if (!ok2) { skipped++; skipReasons["GA8 size mismatch"]++; continue; }
+                if (!ok2) { skipEntry("GA8 size mismatch"); continue; }
                 std::vector<uint8_t> ga((size_t)width * height * 2);
                 for (uint32_t y = 0; y < height; y++) {
                     const uint8_t* row = px + (size_t)y * stride;
                     memcpy(ga.data() + (size_t)y * width * 2, row, (size_t)width * 2);
                 }
-                if (writePNG(uniqueName("png"), width, height, 4, 2, ga)) extracted++;
-                else { skipped++; skipReasons["PNG write failed"]++; }
+                std::string outPath = uniqueName("png");
+                if (writePNG(outPath, width, height, 4, 2, ga)) extractEntry(outPath);
+                else skipEntry("PNG write failed");
             } else {
-                skipped++;
-                skipReasons[std::string("unsupported pixelFormat(") + pixFmt + ")"]++;
+                skipEntry(std::string("unsupported pixelFormat(") + pixFmt + ")");
             }
         }
     }
 
-    std::cout << "\nExtracted: " << extracted << "   Skipped: " << skipped << "\n";
+    manifest.close();
+    std::cout << "\nManifest written to " << outDir << "/manifest.txt (all " << renditions.size() << " entries)\n";
+    std::cout << "Extracted: " << extracted << "   Skipped: " << skipped << "\n";
     if (!skipReasons.empty()) {
         std::cout << "Skip reasons:\n";
         for (auto& kvp : skipReasons) std::cout << "  " << kvp.first << ": " << kvp.second << "\n";
