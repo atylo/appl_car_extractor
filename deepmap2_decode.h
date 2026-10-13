@@ -1,0 +1,22 @@
+#ifndef DEEPMAP2_DECODE_H
+#define DEEPMAP2_DECODE_H
+
+#include <cstdint>
+#include <vector>
+#include <string>
+
+// Decoded, tightly packed pixel buffer. components is normally 4 (in B,G,R,A
+// byte order per pixel -- the same convention already confirmed for this
+// tool's "ARGB"-tagged uncompressed/LZFSE/LZVN pixel data) or 2 (gray, alpha).
+struct DeepMap2Bitmap {
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint8_t components = 0;
+    std::vector<uint8_t> pixels;
+};
+
+// Decodes the data found after a CELM wrapper for compressionType ==
+// DeepMap2 (11). Returns false and sets err on any failure.
+bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, std::string& err);
+
+#endif
