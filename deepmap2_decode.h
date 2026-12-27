@@ -19,4 +19,9 @@ struct DeepMap2Bitmap {
 // DeepMap2 (11). Returns false and sets err on any failure.
 bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, std::string& err);
 
+// Same for compressionType == DeepMapLZFSE (10). width and height come from
+// the csiheader, because the dmap blob does not carry them.
+bool deepmapDecode(const uint8_t* src, size_t srcLen, uint32_t width, uint32_t height,
+                   DeepMap2Bitmap& result, std::string& err);
+
 #endif

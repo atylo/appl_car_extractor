@@ -27,13 +27,27 @@ int16_t add16(int16_t a, int16_t b) {
 
 int absInt(int v) { return v < 0 ? -v : v; }
 
-// LZFSE decode with generous headroom (we don't know the true decompressed
-// size ahead of time here, same situation as the CAR-level LZFSE handling).
+// LZFSE decode, growing the buffer until the stream fits: lzfse_decode_buffer
+// silently truncates and returns the buffer size when it does not.
 bool lzfseDecode(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out, std::string& err) {
-    size_t headroom = srcLen * 8 + (1u << 20); // generous: 8x expansion + 1MB slack
-    out.assign(headroom, 0);
-    size_t got = lzfse_decode_buffer(out.data(), headroom, src, srcLen, nullptr);
-    if (got == 0) { err = "lzfse decode failed"; return false; }
+    for (size_t cap = srcLen * 8 + (1u << 20); cap <= (1u << 30); cap *= 4) {
+        out.resize(cap);
+        size_t got = lzfse_decode_buffer(out.data(), cap, src, srcLen, nullptr);
+        if (got == 0) break;
+        if (got < cap) { out.resize(got); return true; }
+    }
+    err = "lzfse decode failed";
+    return false;
+}
+
+// A compressed segment is either an LZFSE stream ("bvx...") or a raw LZVN
+// stream. maxOut bounds the LZVN output.
+bool decodeSegment(const uint8_t* src, size_t srcLen, size_t maxOut,
+                   std::vector<uint8_t>& out, std::string& err) {
+    if (srcLen >= 4 && memcmp(src, "bvx", 3) == 0) return lzfseDecode(src, srcLen, out, err);
+    out.resize(maxOut);
+    size_t got = car_lzvn_decode_buffer(out.data(), maxOut, src, srcLen);
+    if (got == 0) { err = "lzvn decode failed"; return false; }
     out.resize(got);
     return true;
 }
@@ -221,7 +235,8 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
         for (;; segment++) {
             if ((size_t)compressedBytes > remainingLen) { err = "dmp2 segment needs more bytes than available"; return false; }
             std::vector<uint8_t> decoded;
-            if (!lzfseDecode(remaining, compressedBytes, decoded, err)) {
+            size_t maxOut = (size_t)result.height * (rowBytes + (size_t)result.width * 4 + 1) + 16;
+            if (!decodeSegment(remaining, compressedBytes, maxOut, decoded, err)) {
                 err = "dmp2 segment " + std::to_string(segment) + ": " + err;
                 return false;
             }
@@ -291,4 +306,121 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
 
     err = "unsupported dmp2 encoding method";
     return false;
+}
+
+// ---------- legacy deepmap ("dmap", compressionType 10) --------------------
+// Ported from carfile-go's codec/deepmap. Apple's codec is in vImage
+// (vImageDeepmapDecodeStream*), not CoreUI, so this is not checked against
+// Apple's code.
+static uint32_t dmapLe32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// One container (16-byte header + "dmap" blob) covering width x height.
+static bool decodeDmap(const uint8_t* src, size_t len, uint32_t width, uint32_t height,
+                       DeepMap2Bitmap& out, std::string& err) {
+    if (len < 28 || memcmp(src + 16, "dmap", 4) != 0) { err = "invalid dmap container"; return false; }
+    if (dmapLe32(src + 8) > len - 16) { err = "dmap container truncated"; return false; }
+    len = 16 + (size_t)dmapLe32(src + 8);
+
+    const uint8_t method = src[20], format = src[23];
+    if (format != 2 && format != 4) { err = "unsupported dmap pixel format " + std::to_string(format); return false; }
+    const size_t comps = format;
+    out.width = (uint16_t)width; out.height = (uint16_t)height; out.components = format;
+    out.pixels.assign((size_t)width * height * comps, 0);
+
+    if (method == 1) { // raw
+        if (len - 28 != out.pixels.size()) { err = "dmap raw size mismatch"; return false; }
+        memcpy(out.pixels.data(), src + 28, out.pixels.size());
+        return true;
+    }
+    if (method < 1 || method > 4) { err = "unsupported dmap method " + std::to_string(method); return false; }
+
+    size_t pos = 28;
+    uint32_t segLen = dmapLe32(src + 24);
+    const uint8_t* palette = nullptr;
+    size_t paletteCount = 0, palComps = 0;
+    if (method == 4) { // palette: table, then the first segment's length
+        paletteCount = segLen & 0xffff;
+        palComps = segLen >> 16;
+        if (palComps == 0) palComps = comps - 1;
+        if (paletteCount == 0 || paletteCount > 256 || palComps > comps ||
+            paletteCount * comps + 4 > len - pos) { err = "invalid dmap palette"; return false; }
+        palette = src + pos;
+        pos += paletteCount * comps;
+        segLen = dmapLe32(src + pos);
+        pos += 4;
+    }
+
+    // Pixels are stored as 256x256 tiles, one compressed segment per tile.
+    bool first = true;
+    for (uint32_t y = 0; y < height; y += 256) {
+        const uint32_t th = height - y < 256 ? height - y : 256;
+        for (uint32_t x = 0; x < width; x += 256) {
+            const uint32_t tw = width - x < 256 ? width - x : 256;
+            const size_t count = (size_t)tw * th;
+            if (!first) {
+                if (len - pos < 4) { err = "dmap segment length truncated"; return false; }
+                segLen = dmapLe32(src + pos);
+                pos += 4;
+            }
+            first = false;
+            if (segLen == 0 || segLen > len - pos) { err = "dmap segment truncated"; return false; }
+
+            size_t need = count * comps;                                       // method 3
+            if (method == 2) need = count + th + 2 * (comps - 1) * count;      // alpha, predictors, planes
+            if (method == 4) need = count * (1 + comps - palComps);            // planes, indices
+
+            std::vector<uint8_t> seg, tile;
+            if (!decodeSegment(src + pos, segLen, need + 16, seg, err)) return false;
+            pos += segLen;
+            if (seg.size() < need || seg.size() >= need + 16) { err = "dmap tile size mismatch"; return false; }
+
+            if (method == 2) {
+                if (!decodeDeepmap2DefaultPixels(seg, (int)tw, (int)th, (int)comps, tile, err)) return false;
+            } else if (method == 3) {
+                tile.swap(seg);
+            } else {
+                const size_t sep = comps - palComps;
+                tile.resize(count * comps);
+                for (size_t i = 0; i < count; i++) {
+                    const uint8_t index = seg[count * sep + i];
+                    if (index >= paletteCount) { err = "dmap palette index out of range"; return false; }
+                    memcpy(&tile[i * comps], palette + index * comps, comps);
+                    for (size_t c = 0; c < sep; c++) tile[i * comps + palComps + c] = seg[c * count + i];
+                }
+            }
+            for (uint32_t row = 0; row < th; row++)
+                memcpy(&out.pixels[((size_t)(y + row) * width + x) * comps],
+                       &tile[(size_t)row * tw * comps], (size_t)tw * comps);
+        }
+    }
+    return true;
+}
+
+bool deepmapDecode(const uint8_t* src, size_t srcLen, uint32_t width, uint32_t height,
+                   DeepMap2Bitmap& result, std::string& err) {
+    if (width == 0 || height == 0 || width > 0xffff || height > 0xffff) { err = "bad dmap geometry"; return false; }
+    if (srcLen < 4 || memcmp(src, "KCBC", 4) != 0) return decodeDmap(src, srcLen, width, height, result, err);
+
+    DeepMap2Bitmap all;
+    uint32_t rows = 0;
+    for (size_t off = 0; rows < height; ) {
+        if (srcLen - off < 20 || memcmp(src + off, "KCBC", 4) != 0) { err = "bad KCBC dmap header"; return false; }
+        const uint32_t chunkRows = dmapLe32(src + off + 12), bytes = dmapLe32(src + off + 16);
+        off += 20;
+        if (chunkRows == 0 || chunkRows > height - rows || bytes > srcLen - off) { err = "bad KCBC dmap chunk"; return false; }
+        DeepMap2Bitmap part;
+        if (!decodeDmap(src + off, bytes, width, chunkRows, part, err)) return false;
+        if (rows == 0) all = part;
+        else {
+            if (part.components != all.components) { err = "dmap chunk format mismatch"; return false; }
+            all.pixels.insert(all.pixels.end(), part.pixels.begin(), part.pixels.end());
+        }
+        rows += chunkRows;
+        off += bytes;
+    }
+    all.height = (uint16_t)height;
+    result = all;
+    return true;
 }

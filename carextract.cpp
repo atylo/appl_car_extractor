@@ -26,9 +26,9 @@
 //     https://github.com/richgel999/miniz
 //
 // Not implemented (reported per-entry with a reason, never guessed at):
-//   - rle, palette-img (extracts broken, distorted) , astc, deepmap-lzfse,
-//     and Apple's own "unknow(10)" compression?
-//     -- no known public reference exists for any of these
+//   - rle, palette-img, astc, deepmap-lzfse, deepmap-2, and Apple's own
+//     "unknow(10)" compression -- no known public reference exists for
+//     any of these
 //
 // Build (MinGW64/MSYS2). IMPORTANT: compile the LZFSE/LZVN/miniz .c files
 // with gcc, not g++ -- g++ applies C++ rules even to .c files by default,
@@ -319,7 +319,6 @@ static std::string sanitize(std::string s) {
 }
 
 // Dispatches to the right decoder based on compressionType. Only
-// Dispatches to the right decoder based on compressionType. Only
 // uncompressed (handled by the caller directly) plus LZFSE, LZVN, and zip
 // are implemented -- callers should already have rejected anything else.
 static size_t decodeCompressed(uint32_t compressionType, uint8_t* dst, size_t dstSize,
@@ -334,170 +333,57 @@ static size_t decodeCompressed(uint32_t compressionType, uint8_t* dst, size_t ds
 }
 
 // ---------- palette-img decoding ----------------------------------------
-// Ported from carutil's real, working Rust implementation
-// (github.com/vaguilar/carutil, src/coreui/rendition.rs QuantizedImage +
-// src/coreui/csi.rs's PaletteImg case) rather than derived from a format
-// description. Two details that would have been easy to get wrong by
-// guessing: the palette color byte order is [A,R,G,B] in the file (NOT
-// [B,G,R,A] like the rest of this tool's pixel data), and each index pair
-// is byte-swapped -- the second file byte is the FIRST pixel's palette
-// index, not the first.
-//
-// Output is written in this tool's usual internal B,G,R,A-per-pixel
-// convention (matching everything else that flows through the shared
-// R/G/B swap at the final PNG-write call site), not carutil's literal
-// R,G,B,A -- so this plugs into the existing pipeline without needing any
-// special-casing downstream.
-static uint32_t g_dumpW = 0, g_dumpH = 0; // optional palette-img raw-byte dump filter (by dimensions), set from CLI args in main()
-static bool g_dumpNextPaletteDecode = false; // forces the dump below regardless of dimensions, for internal-link targets
-static std::vector<uint8_t> g_lastPaletteIndices; // full atlas index grid, captured whenever the dump condition fires
-static uint32_t g_lastPaletteW = 0, g_lastPaletteH = 0;
-static std::vector<uint8_t> g_lastPaletteRawIndexBytes; // raw packed index bytes (pre-unpack), same trigger
-static size_t g_lastPaletteBytesPerRow = 0;
-static int g_lastPaletteBitsPerIndex = 0;
+// Follows CoreUI's CUIUncompressQuantizedImageData. The whole payload is one
+// LZFSE stream:
+//   u32 magic 0xCAFEF00D, u32 version (0 or 1), u16 colorCount (max 4096),
+//   colorCount * 4-byte entries stored [A,R,G,B], then the index rows.
+// Indices are 1/2/4/8/16 bits wide and fill each little-endian 16-bit word
+// from its MSB down. Every row is padded to a whole number of those words.
+// Only the BGRA pixel format is handled; CoreUI also has an RGBW variant
+// (8-byte entries), which is not implemented here.
+// Output is this tool's internal B,G,R,A-per-pixel convention.
 static bool decodePaletteImg(const uint8_t* src, size_t srcLen, uint32_t width, uint32_t height,
-                              std::vector<uint8_t>& outBGRA, std::string& err,
-                              std::vector<uint8_t>* outIndices = nullptr) {
+                             std::vector<uint8_t>& outBGRA, std::string& err) {
     if (width == 0 || height == 0) { err = "bad dimensions"; return false; }
 
-    // A single fixed headroom guess came in too close to the real
-    // requirement for larger images (same class of bug as the CELM
-    // pixel-decode truncation fixed earlier) -- lzfse_decode_buffer can
-    // silently stop at "buffer full" rather than the true end of the
-    // stream, which looks identical to a short/corrupt input unless you
-    // know to suspect the buffer size itself. Grow and retry instead of
-    // trusting one estimate.
-    size_t minNeeded = (size_t)width * height + 65536ull * 4 + 4096; // data + max color table + header
+    // lzfse_decode_buffer returns the buffer size when the output does not
+    // fit, so grow and retry until the real end of the stream is reached.
+    size_t headroom = (size_t)width * height * 2 + 4096 * 4 + 4096;
+    const size_t maxHeadroom = headroom * 8 + (16ull << 20);
     std::vector<uint8_t> decoded;
     size_t got = 0;
-    size_t lastHeadroomTried = 0;
-    for (size_t headroom = minNeeded; headroom <= minNeeded * 8 + (16ull << 20); headroom *= 2) {
-        lastHeadroomTried = headroom;
+    for (; headroom <= maxHeadroom; headroom *= 2) {
         decoded.assign(headroom, 0);
         got = lzfse_decode_buffer(decoded.data(), headroom, src, srcLen, nullptr);
-        if (got > 0 && got < headroom) break; // real end of stream reached, not just buffer-full
-        if (got == 0) break; // genuine decode failure, more headroom won't help
+        if (got < headroom) break;
     }
-    if (got < 10) {
-        char buf[160];
-        snprintf(buf, sizeof(buf), "lzfse decode failed or too small (width=%u height=%u srcLen=%zu minNeeded=%zu lastHeadroomTried=%zu got=%zu)",
-                 width, height, srcLen, minNeeded, lastHeadroomTried, got);
-        err = buf;
-        return false;
-    }
-    decoded.resize(got);
+    if (got < 10 || got >= decoded.size()) { err = "lzfse decode failed"; return false; }
 
-    if (!(decoded[0]==0x0D && decoded[1]==0xF0 && decoded[2]==0xFE && decoded[3]==0xCA)) {
-        char buf[160];
-        snprintf(buf, sizeof(buf), "bad QuantizedImage magic (got %02x %02x %02x %02x, decoded.size()=%zu, lastHeadroomTried=%zu)",
-                 decoded[0], decoded[1], decoded[2], decoded[3], decoded.size(), lastHeadroomTried);
-        err = buf;
-        return false;
-    }
-    // decoded[4..7] = version, unused (matches carutil's `_version: u32`)
-    uint16_t colorCount = (uint16_t)(decoded[8] | (decoded[9] << 8));
-    size_t colorTableStart = 10;
-    size_t colorTableBytes = (size_t)colorCount * 4;
-    if (colorTableStart + colorTableBytes > decoded.size()) {
-        char buf[160];
-        snprintf(buf, sizeof(buf), "color table truncated (colorCount=%u need=%zu have=%zu lastHeadroomTried=%zu)",
-                 colorCount, colorTableStart + colorTableBytes, decoded.size(), lastHeadroomTried);
-        err = buf;
-        return false;
-    }
-    size_t dataStart = colorTableStart + colorTableBytes;
-    size_t totalPixels = (size_t)width * height;
+    const uint8_t* d = decoded.data();
+    if (le32(d) != 0xCAFEF00Du) { err = "bad QuantizedImage magic"; return false; }
+    if (le32(d + 4) >= 2) { err = "unknown QuantizedImage version"; return false; }
+    const uint32_t colorCount = le16(d + 8);
+    if (colorCount == 0 || colorCount > 0x1000) { err = "bad color count"; return false; }
 
-    // carutil assumes a fixed 8 bits per index (2 pixels per u16), which
-    // matched none of our real data: every failing entry's actual
-    // decompressed size was almost exactly 1/4 (colorCount <= 4) or 1/2
-    // (colorCount 5-16) of what an 8-bit encoding would need -- the
-    // unmistakable signature of standard variable-bit-depth indexed
-    // encoding (the same technique PNG's own indexed color type uses):
-    // pack multiple low-bit-count indices per byte instead of wasting a
-    // full byte for a palette that doesn't need one.
-    //
-    // Each ROW's packed bits are padded to a byte boundary rather than
-    // treating the whole image as one continuous bitstream -- confirmed
-    // necessary by real output: without this, images showed diagonal
-    // shifting and ghosting/doubling, the signature of progressive
-    // misalignment when a row's bit width doesn't divide evenly and the
-    // next row's data starts mid-byte instead of at a fresh byte. Same
-    // convention PNG's own indexed color type uses per scanline.
-    //
-    // NOTE ON CONFIDENCE: the bit-depth tiers and per-row byte padding are
-    // both forced by real measured data (size ratios, then visual
-    // artifacts). The bit ORDER within each byte (MSB-first, sequential
-    // pixel order, no swap) is still the standard PNG/BMP/TIFF convention
-    // and the best-supported default, but unlike the rest, isn't
-    // independently confirmed against real bytes -- if colors still look
-    // wrong (not just position), that's the next thing to revisit.
-    int bitsPerIndex = colorCount <= 2 ? 1 : colorCount <= 4 ? 2 : colorCount <= 16 ? 4 : 8;
-    size_t bytesPerRow = ((size_t)width * bitsPerIndex + 7) / 8;
-    size_t dataBytes = bytesPerRow * height;
-    if (dataStart + dataBytes > decoded.size()) {
-        char buf[220];
-        snprintf(buf, sizeof(buf), "index data truncated (width=%u height=%u colorCount=%u bitsPerIndex=%d need=%zu have=%zu lastHeadroomTried=%zu got=%zu)",
-                 width, height, colorCount, bitsPerIndex, dataStart + dataBytes, decoded.size(), lastHeadroomTried, got);
-        err = buf;
-        return false;
-    }
+    uint32_t bits = 1;
+    while ((1u << bits) < colorCount) bits *= 2;
 
-    bool doDump = (g_dumpW == width && g_dumpH == height) || g_dumpNextPaletteDecode;
-    if (doDump) {
-        g_dumpNextPaletteDecode = false;
-        std::cout << "\n=== PALETTE DUMP width=" << width << " height=" << height
-                   << " colorCount=" << colorCount << " bitsPerIndex=" << bitsPerIndex
-                   << " bytesPerRow=" << bytesPerRow << " ===\n";
-        std::cout << "Color table (as stored, [A,R,G,B] per entry):\n";
-        for (uint16_t i = 0; i < colorCount; i++) {
-            const uint8_t* c = &decoded[colorTableStart + (size_t)i * 4];
-            char buf[64];
-            snprintf(buf, sizeof(buf), "  [%2u] A=%02x R=%02x G=%02x B=%02x  raw: %02x %02x %02x %02x",
-                     i, c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]);
-            std::cout << buf << "\n";
-        }
-        std::cout << "Raw index-data bytes (" << dataBytes << " total, " << bytesPerRow << "/row):\n";
-        for (size_t i = 0; i < dataBytes; i++) {
-            char buf[8];
-            snprintf(buf, sizeof(buf), "%02x ", decoded[dataStart + i]);
-            std::cout << buf;
-            if ((i + 1) % bytesPerRow == 0) std::cout << "\n";
-        }
-        std::cout << "\n=== END PALETTE DUMP ===\n\n";
-    }
+    const size_t rowBytes = (((size_t)width * bits + 15) / 16) * 2;
+    const size_t dataStart = 10 + (size_t)colorCount * 4;
+    if (got < dataStart || (got - dataStart) / rowBytes < height) { err = "index data truncated"; return false; }
 
-    auto colorAt = [&](uint32_t idx, uint8_t& b, uint8_t& g, uint8_t& r, uint8_t& a) -> bool {
-        if (idx >= colorCount) return false;
-        const uint8_t* c = &decoded[colorTableStart + (size_t)idx * 4];
-        a = c[0]; r = c[1]; g = c[2]; b = c[3]; // file byte order [A,R,G,B]
-        return true;
-    };
-
-    outBGRA.assign(totalPixels * 4, 0);
-    if (outIndices) outIndices->assign(totalPixels, 0);
-    if (doDump) {
-        g_lastPaletteIndices.assign(totalPixels, 0);
-        g_lastPaletteW = width; g_lastPaletteH = height;
-        g_lastPaletteRawIndexBytes.assign(decoded.begin() + dataStart, decoded.begin() + dataStart + dataBytes);
-        g_lastPaletteBytesPerRow = bytesPerRow;
-        g_lastPaletteBitsPerIndex = bitsPerIndex;
-    }
-    int pixelsPerByte = 8 / bitsPerIndex;
-    uint32_t indexMask = (1u << bitsPerIndex) - 1;
+    const uint32_t mask = (1u << bits) - 1;
+    outBGRA.resize((size_t)width * height * 4);
+    uint8_t* out = outBGRA.data();
     for (uint32_t y = 0; y < height; y++) {
-        size_t rowStart = dataStart + (size_t)y * bytesPerRow;
-        for (uint32_t x = 0; x < width; x++) {
-            size_t byteIdx = rowStart + x / pixelsPerByte;
-            int slot = (int)(x % pixelsPerByte); // 0 = MSB-most slot in the byte
-            int shift = 8 - bitsPerIndex * (slot + 1);
-            uint32_t idx = (decoded[byteIdx] >> shift) & indexMask;
-            uint8_t b, g, r, a;
-            if (!colorAt(idx, b, g, r, a)) { err = "palette index out of range"; return false; }
-            size_t p = (size_t)y * width + x;
-            outBGRA[p*4+0]=b; outBGRA[p*4+1]=g; outBGRA[p*4+2]=r; outBGRA[p*4+3]=a;
-            if (outIndices) (*outIndices)[p] = (uint8_t)idx;
-            if (doDump) g_lastPaletteIndices[p] = (uint8_t)idx;
+        const uint8_t* row = d + dataStart + (size_t)y * rowBytes;
+        for (uint32_t x = 0; x < width; x++, out += 4) {
+            const size_t bit = (size_t)x * bits;
+            const uint32_t word = le16(row + (bit / 16) * 2);
+            const uint32_t idx = (word >> (16 - bit % 16 - bits)) & mask;
+            if (idx >= colorCount) { err = "palette index out of range"; return false; }
+            const uint8_t* c = d + 10 + (size_t)idx * 4; // [A,R,G,B]
+            out[0] = c[3]; out[1] = c[2]; out[2] = c[1]; out[3] = c[0];
         }
     }
     return true;
@@ -522,6 +408,18 @@ struct DecodedPixels {
 // into a flat pixel buffer. Self-contained (re-parses the csiheader itself)
 // so it can be called for an arbitrary rendition looked up by index, not
 // just whichever entry the main loop is currently on.
+// Deepmap (10) and Deepmap2 (11). As in CoreUI, when CELM flags bit 0 is set
+// the length field is the number of KCBC chunks, not a byte count.
+static bool decodeDeepmapCELM(const uint8_t* rdata, size_t renditionLen, uint32_t width, uint32_t height,
+                              DeepMap2Bitmap& out, std::string& err) {
+    if (renditionLen < 16) { err = "short CELM"; return false; }
+    size_t len = (le32(rdata + 4) & 1) ? renditionLen - 16 : (size_t)le32(rdata + 12);
+    if (len > renditionLen - 16) { err = "bad pixel data"; return false; }
+    if (le32(rdata + 8) == (uint32_t)RenditionCompressionType::DeepMapLZFSE)
+        return deepmapDecode(rdata + 16, len, width, height, out, err);
+    return deepmap2Decode(rdata + 16, len, out, err);
+}
+
 static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& out, std::string& err) {
     if (value.size() < 184) { err = "short value"; return false; }
     const uint8_t* v = value.data();
@@ -548,10 +446,10 @@ static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& o
     uint32_t compressionType = le32(rdata + 8);
     uint32_t rawLenField = le32(rdata + 12);
 
-    if (compressionType == (uint32_t)RenditionCompressionType::DeepMap2) {
-        if (16 + (size_t)rawLenField > renditionLen) { err = "bad pixel data"; return false; }
+    if (compressionType == (uint32_t)RenditionCompressionType::DeepMap2 ||
+        compressionType == (uint32_t)RenditionCompressionType::DeepMapLZFSE) {
         DeepMap2Bitmap dm2; std::string dm2Err;
-        if (!deepmap2Decode(rdata + 16, rawLenField, dm2, dm2Err)) { err = "deepmap2: " + dm2Err; return false; }
+        if (!decodeDeepmapCELM(rdata, renditionLen, width, height, dm2, dm2Err)) { err = compressionName(compressionType) + ": " + dm2Err; return false; }
         size_t need = (size_t)dm2.width * dm2.height * dm2.components;
         if (dm2.width == 0 || dm2.height == 0 || dm2.pixels.size() < need) { err = "deepmap2 size mismatch"; return false; }
         out.width = dm2.width; out.height = dm2.height; out.components = dm2.components;
@@ -562,6 +460,7 @@ static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& o
     if (compressionType == (uint32_t)RenditionCompressionType::PaletteImg) {
         if (16 + (size_t)rawLenField > renditionLen) { err = "bad pixel data"; return false; }
         if (width == 0 || height == 0) { err = "bad pixel data"; return false; }
+        if (bpp != 4) { err = std::string("palette_img: unsupported pixelFormat(") + pixFmt + ")"; return false; }
         std::vector<uint8_t> palPixels;
         if (!decodePaletteImg(rdata + 16, rawLenField, width, height, palPixels, err)) return false;
         out.width = width; out.height = height; out.components = 4;
@@ -724,17 +623,10 @@ static bool cropPixelRect(const DecodedPixels& source, const InternalLinkInfo& r
 }
 
 int main(int argc, char** argv) {
-    std::cout << "BUILD MARKER: palette-img-raw-bytes-v7\n";
     if (argc < 3) {
-        std::cerr << "usage: " << argv[0] << " <Assets.car> <output_dir> [dumpWidth dumpHeight]\n";
+        std::cerr << "usage: " << argv[0] << " <Assets.car> <output_dir>\n";
         return 1;
     }
-    if (argc >= 5) {
-        g_dumpW = (uint32_t)atoi(argv[3]);
-        g_dumpH = (uint32_t)atoi(argv[4]);
-        std::cout << "DEBUG: will dump raw palette-img bytes for any " << g_dumpW << "x" << g_dumpH << " entry\n";
-    }
-
     std::string outDir = argv[2];
 
     try {
@@ -998,15 +890,6 @@ int main(int argc, char** argv) {
         if (layout == (uint16_t)RenditionLayoutType::InternalReference) {
             InternalLinkInfo link = findInternalLinkTLV(v, tvlLength);
             if (link.found) {
-                bool forceDump = (link.w == g_dumpW && link.h == g_dumpH);
-                if (forceDump) {
-                    std::cout << "\n=== INTERNAL LINK MATCH name='" << niceBase << "' ===\n"
-                              << "crop rect: x=" << link.x << " y=" << link.y << " w=" << link.w << " h=" << link.h << "\n"
-                              << "linkedKey tokens: ";
-                    for (auto& t : link.linkedKey) std::cout << "(" << t.first << "=" << t.second << ") ";
-                    std::cout << "\n";
-                    g_dumpNextPaletteDecode = true; // force-dump the target atlas's raw palette data below
-                }
                 int targetIdx = findLinkedRendition(fullKeys, link.linkedKey);
                 if (targetIdx == -1) {
                     skipEntry("internal link: no matching target rendition found");
@@ -1016,7 +899,7 @@ int main(int argc, char** argv) {
                     skipEntry("internal link: target key matched more than one rendition (ambiguous)");
                     continue;
                 }
-                if (!targetCache.count(targetIdx) || forceDump) {
+                if (!targetCache.count(targetIdx)) {
                     DecodedPixels decoded;
                     std::string derr;
                     if (!decodeCELMPixels(renditions[targetIdx].value, decoded, derr)) {
@@ -1024,64 +907,12 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     targetCache[targetIdx] = std::move(decoded);
-                    if (forceDump) {
-                        std::cout << "target rendition #" << targetIdx << " decoded atlas size: "
-                                  << targetCache[targetIdx].width << "x" << targetCache[targetIdx].height
-                                  << " components=" << targetCache[targetIdx].components << "\n";
-                    }
                 }
                 DecodedPixels cropped;
                 std::string cerr;
                 if (!cropPixelRect(targetCache[targetIdx], link, cropped, cerr)) {
                     skipEntry("internal link: crop failed: " + cerr);
                     continue;
-                }
-                if (forceDump && !g_lastPaletteIndices.empty() && g_lastPaletteW == targetCache[targetIdx].width && g_lastPaletteH == targetCache[targetIdx].height) {
-                    std::cout << "\n=== CROPPED INDEX GRID (from atlas " << g_lastPaletteW << "x" << g_lastPaletteH
-                              << ", crop x=" << link.x << " y=" << link.y << " w=" << link.w << " h=" << link.h
-                              << ", Y-flip applied) ===\n";
-                    for (uint32_t row = 0; row < link.h; row++) {
-                        int64_t srcY = (int64_t)g_lastPaletteH - (int64_t)link.y - (int64_t)link.h + row;
-                        for (uint32_t col = 0; col < link.w; col++) {
-                            uint32_t srcX = link.x + col;
-                            size_t idx = (size_t)srcY * g_lastPaletteW + srcX;
-                            char buf[4];
-                            snprintf(buf, sizeof(buf), "%x ", (unsigned)(idx < g_lastPaletteIndices.size() ? g_lastPaletteIndices[idx] : 0xFF));
-                            std::cout << buf;
-                        }
-                        std::cout << "\n";
-                    }
-                    std::cout << "=== END CROPPED INDEX GRID ===\n\n";
-
-                    // Raw bytes for exactly this region (small margin around
-                    // the crop), so we can see precisely what's stored
-                    // instead of inferring it through decoded colors.
-                    if (!g_lastPaletteRawIndexBytes.empty() && g_lastPaletteBitsPerIndex > 0) {
-                        int pixelsPerByte = 8 / g_lastPaletteBitsPerIndex;
-                        int64_t xMin = (int64_t)link.x - 4; if (xMin < 0) xMin = 0;
-                        int64_t xMax = (int64_t)link.x + (int64_t)link.w - 1 + 4; if (xMax >= (int64_t)g_lastPaletteW) xMax = g_lastPaletteW - 1;
-                        size_t byteStart = (size_t)xMin / pixelsPerByte;
-                        size_t byteEnd = (size_t)xMax / pixelsPerByte;
-                        int64_t yTop = (int64_t)g_lastPaletteH - (int64_t)link.y - (int64_t)link.h - 1;
-                        int64_t yBot = (int64_t)g_lastPaletteH - (int64_t)link.y;
-                        if (yTop < 0) yTop = 0;
-                        if (yBot >= (int64_t)g_lastPaletteH) yBot = g_lastPaletteH - 1;
-                        std::cout << "=== RAW BYTES for atlas columns x=" << (xMin) << ".." << xMax
-                                  << " (byte " << byteStart << ".." << byteEnd << "), rows y=" << yTop << ".." << yBot
-                                  << " (crop rows are the middle " << link.h << ") ===\n";
-                        for (int64_t row = yTop; row <= yBot; row++) {
-                            std::cout << "y=" << row << ": ";
-                            size_t rowBase = (size_t)row * g_lastPaletteBytesPerRow;
-                            for (size_t b = byteStart; b <= byteEnd; b++) {
-                                char buf[8];
-                                size_t idx = rowBase + b;
-                                snprintf(buf, sizeof(buf), "%02x ", idx < g_lastPaletteRawIndexBytes.size() ? g_lastPaletteRawIndexBytes[idx] : 0xFF);
-                                std::cout << buf;
-                            }
-                            std::cout << "\n";
-                        }
-                        std::cout << "=== END RAW BYTES ===\n\n";
-                    }
                 }
                 std::string outPath;
                 bool wrote = false;
@@ -1174,18 +1005,16 @@ int main(int argc, char** argv) {
                 compressionType != (uint32_t)RenditionCompressionType::LZVN &&
                 compressionType != (uint32_t)RenditionCompressionType::Zip &&
                 compressionType != (uint32_t)RenditionCompressionType::DeepMap2 &&
+                compressionType != (uint32_t)RenditionCompressionType::DeepMapLZFSE &&
                 compressionType != (uint32_t)RenditionCompressionType::PaletteImg) {
                 skipEntry("compressed(" + compressionStr + ") - not implemented");
                 continue;
             }
 
             if (compressionType == (uint32_t)RenditionCompressionType::PaletteImg) {
-                // Ported from carutil's real QuantizedImage implementation
-                // (see decodePaletteImg above) -- outputs the usual
-                // internal B,G,R,A-per-pixel convention, so it plugs into
-                // the same swap-at-write step as everything else.
                 if (16 + (size_t)rawLenField > renditionLen) { skipEntry("bad pixel data"); continue; }
                 if (width == 0 || height == 0) { skipEntry("bad pixel data"); continue; }
+                if (strcmp(pixFmt, "ARGB") != 0) { skipEntry(std::string("palette_img: unsupported pixelFormat(") + pixFmt + ")"); continue; }
                 std::vector<uint8_t> palPixels;
                 std::string palErr;
                 if (!decodePaletteImg(rdata + 16, rawLenField, width, height, palPixels, palErr)) {
@@ -1203,18 +1032,18 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            if (compressionType == (uint32_t)RenditionCompressionType::DeepMap2) {
+            if (compressionType == (uint32_t)RenditionCompressionType::DeepMap2 ||
+                compressionType == (uint32_t)RenditionCompressionType::DeepMapLZFSE) {
                 // Deepmap2 produces its own tightly-packed bitmap directly
                 // (ported from carfile-go's codec/deepmap2 -- see
                 // deepmap2_decode.cpp/.h) -- it doesn't go through the
                 // stride/padding reconstruction below at all, since there's
                 // no padding to reconstruct: the decoder already emits
                 // exact rows.
-                if (16 + (size_t)rawLenField > renditionLen) { skipEntry("bad pixel data"); continue; }
                 DeepMap2Bitmap dm2;
                 std::string dm2Err;
-                if (!deepmap2Decode(rdata + 16, rawLenField, dm2, dm2Err)) {
-                    skipEntry("deepmap2 decode failed: " + dm2Err);
+                if (!decodeDeepmapCELM(rdata, renditionLen, width, height, dm2, dm2Err)) {
+                    skipEntry(compressionStr + " decode failed: " + dm2Err);
                     continue;
                 }
                 if (dm2.width == 0 || dm2.height == 0 || dm2.pixels.empty()) {
