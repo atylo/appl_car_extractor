@@ -1,104 +1,119 @@
 # CAR Extractor
 
-A standalone C++ command-line extractor for Apple's compiled asset catalogs (`Assets.car`). It reads the BOM container and the CAR-specific rendition tables directly, then exports supported raster renditions as PNG and raw-data renditions as their original file formats where possible.
+A standalone C++17 command-line extractor for Apple's compiled asset catalogs (`Assets.car`). It reads the BOM container and the CAR-specific tables directly, enumerates renditions, and extracts supported assets without linking against Apple's private `CoreUI.framework` or `Bom.framework`.
 
-The project does **not** link against Apple's private `CoreUI.framework` or `Bom.framework`. It implements the read-only parsing and decoding paths itself, so it can be built and run on Windows.
+The project is a reverse-engineered, read-only implementation of selected parts of Apple's asset-catalog pipeline. It can decode several raster formats to PNG, preserve other payloads as files, and record entries it cannot process in a manifest. It is not a replacement for CoreUI's full rendition-selection and rendering system.
+
 
 ## Features implemented
 
 ### BOM and CAR parsing
 
-- Validates the `BOMStore` file magic and reads the BOM header, block-pointer table, and named-block table.
-- Handles the BOM container's big-endian fields and the CAR-specific little-endian data separately.
-- Traverses the BOM tree leaf chain to read named CAR tables.
-- Reads `KEYFORMAT` and `RENDITIONS`; reads `FACETKEYS` when present to map rendition identifiers to asset names.
-- Parses rendition keys and selected `csiheader` metadata, including dimensions, scale information, pixel format, layout, original source filename, and rendition-data length.
-- Recognizes and labels known rendition-layout and compression-type values. A layout name being recognized does not mean that layout's rendering semantics are implemented.
+- Checks the `BOMStore` magic and reads the BOM header, block-pointer table, and named-block table.
+- Handles the BOM container's big-endian fields separately from the little-endian CAR-specific structures.
+- Reads named blocks and traverses the BOM tree structure by descending to the leftmost leaf and following the leaf-node forward links.
+- Requires the `KEYFORMAT` and `RENDITIONS` named blocks. `FACETKEYS` is optional and is used to map rendition identifiers to human-readable asset names.
+- Builds the full rendition-key attributes needed for internal-reference matching. It also reads the identifier, idiom, and other selected key values used during extraction and naming.
+- Reads selected `csiheader` metadata: width, height, scale factor, pixel format, layout, source filename, TLV length, and rendition-data length.
+- Recognizes and names a range of known rendition-layout and compression-type values. A recognized layout name does not imply that its rendering semantics are implemented.
 
-The parser currently expects the catalog to contain the named `KEYFORMAT` and `RENDITIONS` blocks. `FACETKEYS` is optional; when it is absent or an identifier has no name, the manifest uses an `asset_<id>` fallback.
+The current tree walker decides which of each leaf entry's two referenced blocks is the key and which is the value using their relative sizes. This works for the catalog structures used during development, but remains a heuristic that should be validated against more BOM/CAR variants.
 
-### Extraction and output
+### Asset naming and manifest
 
-- Writes supported pixel renditions as PNG using `stb_image_write`.
-- Extracts raw-data renditions to files rather than attempting to render them. The raw-data path can preserve formats such as JPEG, HEIF, PDF, and SVG when their rendition metadata identifies them; other payloads use a `.dat` fallback or a usable source-file extension.
-- Uses the original source filename from the rendition metadata when available. Otherwise, it falls back to the asset name and scale/idiom information.
-- Sanitizes filesystem-invalid filename characters and adds a numeric suffix when output names collide.
-- Writes `manifest.txt` in the output directory with one row per rendition, including the asset name, original filename, dimensions, scale, pixel format, layout, compression, and extraction/skip status.
-- Reports totals and grouped skip reasons on the console. Unsupported entries are recorded in the manifest instead of being silently discarded.
+- Prefers the original source filename stored in rendition metadata. For image output, its extension is replaced with `.png`; for raw file renditions, the original extension is retained when it looks usable.
+- Falls back to an asset name derived from `FACETKEYS` or `asset_<identifier>`, with scale/idiom information where available.
+- Replaces filesystem-invalid filename characters and adds numeric suffixes when output names collide.
+- Writes `manifest.txt` with one row per rendition, including index, asset name, original filename, dimensions, scale factor, pixel format, layout, compression, and extraction/skip status.
+- Records skipped entries with a reason rather than silently omitting them.
+- Prints extraction totals and counts grouped by skip reason.
 
-### Raster pixel formats
+### Raster output
 
-For ordinary pixel renditions, the current PNG path supports:
+Supported raster output paths include:
 
-- `ARGB`: four bytes per pixel. The stored byte order is handled as BGRA and converted to RGBA for PNG output.
-- `GA8`: grayscale plus alpha, two bytes per pixel.
+- 8-bit RGBA PNG.
+- 8-bit grayscale-plus-alpha PNG.
+- 16-bit RGBA PNG for supported wide/RGBW paths.
+- 16-bit grayscale-plus-alpha PNG for supported GA16 paths.
 
-The decoder also accounts for row padding in ordinary pixel buffers. Deepmap decoders can produce either two- or four-component output. Palette-image decoding currently supports the four-byte BGRA palette form, not CoreUI's RGBW palette variant.
+`stb_image_write` is used for 8-bit PNG output. The 16-bit PNG writer is implemented in the project and reuses stb's zlib compressor. The stored pixel buffers are treated as premultiplied-alpha data and converted to straight alpha for PNG output.
 
-### Compression and special rendition data
+### Pixel formats
 
-The current code handles these pixel compression types:
+| Pixel format | Current handling |
+|---|---|
+| `ARGB` | Supported. The stored byte order is treated as BGRA and reordered for RGBA PNG output. |
+| `GA8` | Supported as grayscale plus alpha. |
+| `RGB5` | The packed 16-bit x1R5G5B5-style data is expanded to 8-bit RGBA. |
+| `GA16` | Supported by the extended pixel decoder and 16-bit PNG writer for applicable rendition paths. |
+| `RGBW` | Supported by extended/wide paths, including 16-bit output and the wide PaletteImg path. |
+| Other formats | Not generally decoded as raster images; unsupported formats are recorded in the manifest. Some texture/compressed payloads are preserved as files instead. |
 
-| Compression value | Name in the code | Current support |
+The ordinary ARGB and GA8 paths reconstruct row stride when the decoded pixel buffer contains row padding. The extended decoder also handles the pixel formats and deep/wide sample paths listed above, subject to each compression decoder's constraints.
+
+## Compression and payload support
+
+The table describes what this program currently does with the known compression values in its enum. “Extracted” means the payload is written in a usable or partially interpreted container format; it does **not** mean the texture/video content is decoded to PNG.
+
+| Value | Name | Current handling |
 |---:|---|---|
-| 0 | Uncompressed | Supported |
-| 2 | Zip | Supported through an inflate wrapper (GZIP is detected first, with zlib/raw-DEFLATE fallbacks) |
-| 3 | LZVN | Supported, including KCBC chunked pixel data |
-| 4 | LZFSE | Supported, including KCBC chunked pixel data |
-| 8 | PaletteImg | Supported for the BGRA/`ARGB` path |
-| 10 | DeepMapLZFSE | Supported by the legacy `dmap` decoder, including KCBC-wrapped data |
-| 11 | DeepMap2 | Supported for the implemented `dmp2` methods and KCBC-wrapped segments |
+| 0 | Uncompressed | Decodes supported pixel formats to PNG. |
+| 1 | RLE | Decodes row-based RLE data when the encoded unit size matches the pixel format. |
+| 2 | Zip | Inflates pixel data using the vendored miniz `tinfl` implementation. The wrapper tries GZIP first, then zlib-wrapped and raw DEFLATE. |
+| 3 | LZVN | Decodes pixel data using a small wrapper around Apple's low-level LZVN decoder from the vendored LZFSE source. |
+| 4 | LZFSE | Decodes pixel data using Apple's open-source LZFSE decoder. |
+| 5 | JPEG-LZFSE | Decodes the JPEG colour plane and the LZFSE-compressed alpha plane. Writes PNG when non-opaque alpha is present; writes the JPEG directly when the image is opaque. |
+| 6 | Blurred | Decodes the radiosity/blurred pixel representation using the embedded low-resolution grid and reconstruction filter. The current path is for four-byte pixels. |
+| 7 | ASTC | Unwraps the packed payload and writes ASTC data when recognized; ATEC or other payloads are preserved as `.atec` / `.bin` as appropriate. It does not decode ASTC blocks to PNG. |
+| 8 | PaletteImg | Decodes quantized palette-image data, including the ARGB palette path and the wide RGBW path, to PNG. |
+| 9 | HEVC | Extracts the image payload from the HEVC rendition wrapper as `.heic`; it does not decode the image to PNG. |
+| 10 | DeepMapLZFSE | Decodes legacy `dmap` data using the raw, default, lossless, and palette methods implemented in `deepmap2_decode.cpp`, including 256×256 tile handling. |
+| 11 | DeepMap2 | Decodes the `dmp2` raw, default, lossless, and palette methods implemented in `deepmap2_decode.cpp`. The wide RGBW path is supported for non-palette methods. |
+| 12 | DXTC | Unwraps the packed payload. A recognized ATEC format-42 BC7 payload is converted to a DDS file; other payloads are preserved rather than decoded to PNG. |
 
-Additional implemented paths:
+### Chunked pixel streams
 
-- The LZFSE decoder is vendored from Apple's open-source LZFSE project.
-- The standalone LZVN wrapper calls the low-level LZVN decoder included in that LZFSE source.
-- `DeepMap2` currently handles the `Default`, `Lossless`, and `Palette` encoding methods. Other methods or versions are rejected with a reason.
-- Legacy `DeepMap` (`dmap`) currently handles its raw, default, lossless, and palette methods for its supported two- and four-component pixel formats.
-- Internal-reference renditions (`InternalReference`, layout value 1003) are resolved through the type-1010 TLV link. The extractor finds the target rendition by its full key, decodes the target atlas, crops the requested rectangle, and accounts for the coordinate-system Y flip. Decoded target renditions are cached during extraction.
-- Raw-Data Renditions. The raw-data wrapper is recognized by the on-disk `DWAR` tag. A nonzero raw-data flag is treated as LZFSE-compressed content.
+The CELM stream reader checks the rendition flags for the chunked-data bit. When set, the length field is treated as a chunk count and the code reads per-chunk row counts and compressed sizes from the KCBC-style chunk records. The stream path is used for LZFSE, LZVN, and Zip data. The DeepMap and DeepMap2 decoders also contain their own KCBC segment handling.
 
-## Not implemented yet
+### Special rendition data
 
-The executable explicitly skips unsupported entries and includes the reason in `manifest.txt`. Current gaps visible in the source include:
+- **Raw-data renditions:** Recognizes the raw-data wrapper, copies its payload to a file, and LZFSE-decompresses it when the wrapper flags are nonzero. The extension is inferred from the pixel-format tag where known (`JPEG`, `HEIF`, `PDF`, `SVG`) and is overridden by a usable original filename extension. Otherwise it uses `.dat`.
+- **Internal references:** Handles layout value `1003` when a type-`1010` TLV link is present. It matches the link's attribute tokens against the full keys of other renditions, decodes the target rendition once, crops the requested rectangle, and accounts for the coordinate-origin Y flip. Decoded targets are cached during the run. Missing or ambiguous targets are reported as skipped.
+- **ATEC to DDS:** Converts the recognized ATEC format-42 BC7 block payload to a DX10-style DDS container. Other ATEC variants are retained as `.atec` rather than interpreted.
 
-### Compression formats
+## Not implemented or incomplete
 
-- RLE (compression value 1).
-- JPEG-LZFSE (5).
-- Blurred (6).
-- ASTC (7).
-- HEVC (9).
-- DXTC (12).
-- Unknown or future compression values.
+The tool is deliberately conservative: it skips unsupported entries and explains why in `manifest.txt`. Current limitations visible in the source include:
 
-### Pixel formats and palette variants
+### Compression and image decoding
 
-- Pixel formats other than `ARGB` and `GA8` in the ordinary bitmap path. (like `GA16`)
-- The RGBW palette-image variant.
-- Additional Deepmap/Deepmap2 component formats, methods, or versions not handled by the current decoders.
+- ASTC block decoding to PNG. The current code extracts the compressed payload; it does not decompress ASTC texture blocks.
+- General DXTC/texture decoding. Only the recognized ATEC BC7 format-42 case is wrapped as DDS; other payloads are preserved.
+- HEVC/HEIF image decoding to PNG. HEVC renditions are extracted as `.heic` files only.
+- Compression values not explicitly handled by the current dispatch, including unknown or future values.
+- Additional variants of JPEG-LZFSE, Blurred, RLE, PaletteImg, DeepMap, and DeepMap2 that do not match the structures, component counts, or methods currently implemented.
 
-### Rendition types and layout semantics
+### Rendition types and CoreUI layout behavior
 
-- External-link resolution.
-- Layer stacks, layer groups, and other multi-layer content.
-- Packed-image and atlas formats beyond the implemented internal-reference crop path.
-- Named-content, texture, texture-image, recognition-object, and other specialized rendition payloads.
-- Color renditions are identified but currently skipped rather than exported as color data.
-- Three-part, nine-part, and other slice/tile layout semantics are named in the layout table, but the tool does not reconstruct or render those layouts as CoreUI does.
-- Vector/SVG/PDF rendition interpretation or rasterization. Raw SVG/PDF files may be extracted through the raw-data path, but they are not rendered by this program.
-- Animation and other higher-level CoreUI rendering behavior.
-- Unsusual KCBC chunk data.
+- External-link resolution (layout value `1001`).
+- Layer-stack and layered-icon assembly (including layout value `1002`).
+- Packed-image interpretation beyond the internal-reference cropping path.
+- Named-content, thinning-placeholder, texture, texture-image, color, multisize-image-set, layer-reference, content-rendition, and recognition-object semantics.
+- Color renditions are recognized by layout and skipped; they are not exported as color values or serialized color profiles.
+- Three-part, nine-part, tile, scale, and other slice-layout semantics are named but not reconstructed or rendered as CoreUI would render them.
+- Vector, PDF, and SVG rasterization. Raw SVG/PDF payloads can be extracted, but the program does not render them.
+- Higher-level asset selection behavior: trait matching, appearance selection, scale/idiom fallback, localization, and CoreUI's rendition-selection rules.
 
 ### Parser and application improvements
 
-- More exhaustive validation of BOM block indices, tree-node links, table sizes, and rendition-specific lengths before dereferencing data. The current parser has basic file and length checks, but it is not yet a hardened parser for hostile or deliberately malformed catalogs.
-- Replace or further validate the current tree key/value size heuristic against more catalog samples and BOM variants.
-- Support additional named catalog blocks and metadata beyond the tables currently consumed.
-- Reduce peak memory use. The current implementation loads the complete `.car` file into memory and copies tree keys/values while walking the trees.
-- Add command-line options such as list-only mode, filtering, verbose/debug control, and selective extraction.
-- Add automated regression tests and a collection of small test catalogs covering multiple macOS/CAR versions and every supported compression path.
-- Improve `build.bat` error handling so a failed compile/link stops the script instead of continuing to its success message.
+- More exhaustive bounds checking for every BOM block index, block offset/length, tree-node pointer, and rendition-specific structure. The parser has basic checks, but should not yet be treated as hardened against maliciously malformed catalogs.
+- Replace or further validate the key/value size heuristic in `walkTree` against more catalog samples and BOM variants.
+- Support additional named catalog blocks and metadata beyond `KEYFORMAT`, `FACETKEYS`, and `RENDITIONS`.
+- Reduce peak memory use. The full CAR file is loaded into memory, and tree entries are copied into vectors.
+- Add list-only mode, filtering, selective extraction, and configurable verbosity/debug output.
+- Add automated regression tests and small test catalogs covering supported paths and multiple CAR/macOS generations.
+- Improve `build.bat` error handling: it currently continues to its success message even if an earlier compiler or linker command fails.
 
 
 ## Relationship to Apple's frameworks
