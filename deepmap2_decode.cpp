@@ -12,6 +12,7 @@
 
 #include "deepmap2_decode.h"
 #include <cstring>
+#include <cmath>
 #include <cstdint>
 
 extern "C" {
@@ -50,6 +51,24 @@ bool decodeSegment(const uint8_t* src, size_t srcLen, size_t maxOut,
     if (got == 0) { err = "lzvn decode failed"; return false; }
     out.resize(got);
     return true;
+}
+
+// Wide raw/lossless data is what vImage copies to its output: IEEE half
+// floats. Convert in place to 0..65535, clamped to 0..1.
+void halfsToU16(std::vector<uint8_t>& px) {
+    for (size_t i = 0; i + 1 < px.size(); i += 2) {
+        const uint32_t h = (uint32_t)px[i] | ((uint32_t)px[i + 1] << 8);
+        const int exp = (h >> 10) & 31, man = h & 1023;
+        uint32_t v = 0;
+        if (!(h & 0x8000)) {
+            if (exp == 31) v = man ? 0 : 65535;
+            else {
+                const float f = exp ? std::ldexp((float)(man + 1024), exp - 25) : std::ldexp((float)man, -24);
+                v = f >= 1.0f ? 65535 : (uint32_t)(f * 65535.0f + 0.5f);
+            }
+        }
+        px[i] = (uint8_t)v; px[i + 1] = (uint8_t)(v >> 8);
+    }
 }
 
 // Matches deepmap2DefaultRowCount: infer how many rows a decompressed
@@ -104,7 +123,7 @@ void unpredictDeepmapRow(std::vector<int16_t>& row, const std::vector<int16_t>& 
 
 // Matches decodeDeepmap2DefaultPixels exactly.
 bool decodeDeepmap2DefaultPixels(const std::vector<uint8_t>& src, int width, int height, int components,
-                                  std::vector<uint8_t>& pixelsOut, std::string& err) {
+                                  std::vector<uint8_t>& pixelsOut, std::string& err, bool wide = false) {
     if (components != 2 && components != 4) { err = "dmp2 default encoding: unsupported components"; return false; }
     size_t pixelCount = (size_t)width * height;
     int residualComponents = components - 1;
@@ -118,7 +137,7 @@ bool decodeDeepmap2DefaultPixels(const std::vector<uint8_t>& src, int width, int
 
     std::vector<int16_t> previous((size_t)width * 3, 0);
     std::vector<int16_t> current((size_t)width * 3, 0);
-    pixelsOut.assign(pixelCount * components, 0);
+    pixelsOut.assign(pixelCount * components * (wide ? 2 : 1), 0);
 
     for (int row = 0; row < height; row++) {
         std::fill(current.begin(), current.end(), (int16_t)0);
@@ -137,7 +156,7 @@ bool decodeDeepmap2DefaultPixels(const std::vector<uint8_t>& src, int width, int
         unpredictDeepmapRow(current, previous, predictors[row]);
         for (int column = 0; column < width; column++) {
             int source = column * 3;
-            size_t dest = ((size_t)row * width + column) * components;
+            size_t dest = ((size_t)row * width + column) * components * (wide ? 2 : 1);
             if (components == 2) {
                 pixelsOut[dest] = (uint8_t)current[source];
                 pixelsOut[dest + 1] = alpha[(size_t)row * width + column];
@@ -150,6 +169,23 @@ bool decodeDeepmap2DefaultPixels(const std::vector<uint8_t>& src, int width, int
             int16_t green = (int16_t)((int32_t)temporary + (int32_t)cg);
             int16_t blue = (int16_t)((int32_t)temporary - (int32_t)co / 2);
             int16_t red = (int16_t)((int32_t)blue + (int32_t)co);
+            if (wide) {
+                // Residual units are taken as 1/512 (carfile-go). Values are
+                // clamped to 0..1, the range a PNG can hold. Output is R,G,B,A, with
+                // "red" and "blue" named as in the 8-bit path below.
+                auto scale = [](int v) -> uint16_t {
+                    if (v <= 0) return 0;
+                    if (v >= 512) return 65535;
+                    return (uint16_t)((v * 65535 + 256) / 512);
+                };
+                const uint16_t px[4] = { scale(red), scale(green), scale(blue),
+                                         (uint16_t)(alpha[(size_t)row * width + column] * 257) };
+                for (int i = 0; i < 4; i++) {
+                    pixelsOut[dest + i * 2] = (uint8_t)px[i];
+                    pixelsOut[dest + i * 2 + 1] = (uint8_t)(px[i] >> 8);
+                }
+                continue;
+            }
             pixelsOut[dest + 0] = (uint8_t)red;
             pixelsOut[dest + 1] = (uint8_t)green;
             pixelsOut[dest + 2] = (uint8_t)blue;
@@ -199,7 +235,7 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
         return true;
     }
 
-    if (srcLen < 32) { err = "Deepmap2 payload is truncated"; return false; }
+    if (srcLen < 28) { err = "Deepmap2 payload is truncated"; return false; }
     uint32_t outerVersion = (uint32_t)src[0] | ((uint32_t)src[1]<<8) | ((uint32_t)src[2]<<16) | ((uint32_t)src[3]<<24);
     // outerEncoding at [4:8] is read by the Go code only for the error
     // message on an unsupported method -- not otherwise used.
@@ -213,6 +249,14 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
     uint8_t method = src[20];
     uint8_t blobVersion = src[21];
     result.components = src[23];
+    result.wide = false;
+    if (src[23] == 20) { // wide RGBA (vImage has no palette method for it)
+        if (method == 4) { err = "dmp2 wide pixel format: no palette method"; return false; }
+        result.components = 4;
+        result.wide = true;
+    }
+    // Raw (1) has a 12-byte blob header; the others have at least 16.
+    if (containerEnd < (method == 1 ? 28u : 32u)) { err = "Deepmap2 payload is truncated"; return false; }
     result.width = (uint16_t)(src[24] | (src[25] << 8));
     result.height = (uint16_t)(src[26] | (src[27] << 8));
     if (blobVersion != 1) { err = "unsupported dmp2 blob version"; return false; }
@@ -223,9 +267,17 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
     const uint8_t* payload = src + 32;
     size_t payloadLen = containerEnd - 32;
 
+    if (method == 1) { // Raw: pixels follow the 12-byte blob header
+        const size_t need = (size_t)result.width * result.height * result.components * (result.wide ? 2 : 1);
+        if (containerEnd - 28 < need) { err = "dmp2 raw data truncated"; return false; }
+        result.pixels.assign(src + 28, src + 28 + need);
+        if (result.wide) halfsToU16(result.pixels);
+        return true;
+    }
+
     if (method == 2 || method == 3) { // Default or Lossless
         bool isDefault = (method == 2);
-        size_t rowBytes = (size_t)result.width * result.components;
+        size_t rowBytes = (size_t)result.width * result.components * (result.wide ? 2 : 1);
         const uint8_t* remaining = payload;
         size_t remainingLen = payloadLen;
         uint32_t compressedBytes = descriptor;
@@ -245,7 +297,7 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
                 if (!deepmap2DefaultRowCount(decoded.size(), result.width, result.components, rows, err)) return false;
                 if (segment == 0 && rows != result.height) { err = "dmp2 first segment row count mismatch"; return false; }
                 std::vector<uint8_t> pixels;
-                if (!decodeDeepmap2DefaultPixels(decoded, result.width, rows, result.components, pixels, err)) return false;
+                if (!decodeDeepmap2DefaultPixels(decoded, result.width, rows, result.components, pixels, err, result.wide)) return false;
                 result.pixels.insert(result.pixels.end(), pixels.begin(), pixels.end());
                 totalRows += (uint64_t)rows;
             } else {
@@ -265,42 +317,51 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
         }
         if (totalRows > 0xffff) { err = "dmp2 height exceeds format limit"; return false; }
         result.height = (uint16_t)totalRows;
+        if (!isDefault && result.wide) halfsToU16(result.pixels);
         return true;
     }
 
     if (method == 4) { // Palette
-        int paletteCount = (int)(descriptor & 0xffff);
-        int paletteComponents = (int)(descriptor >> 16);
+        // Entries are always 4 bytes. With 4 palette components a tile holds
+        // only indices; with 3 it holds an alpha plane, then indices.
+        const size_t paletteCount = descriptor & 0xffff;
+        const uint32_t paletteComponents = descriptor >> 16;
         if (paletteCount == 0 || paletteCount > 256) { err = "invalid dmp2 palette size"; return false; }
-        if (paletteComponents != result.components) { err = "dmp2 palette component count mismatch"; return false; }
-        size_t paletteBytes = (size_t)paletteCount * paletteComponents;
-        if (paletteBytes + 4 > payloadLen) { err = "dmp2 palette header truncated"; return false; }
-        uint32_t encodedBytes = (uint32_t)payload[paletteBytes] | ((uint32_t)payload[paletteBytes+1]<<8) |
-                                 ((uint32_t)payload[paletteBytes+2]<<16) | ((uint32_t)payload[paletteBytes+3]<<24);
-        size_t encodedStart = paletteBytes + 4;
-        uint64_t encodedEnd = (uint64_t)encodedStart + encodedBytes;
-        if (encodedEnd > payloadLen) { err = "dmp2 palette index stream truncated"; return false; }
-        size_t indexCount = (size_t)result.width * result.height;
-        const uint8_t* encodedIndices = payload + encodedStart;
-        size_t encodedIndicesLen = (size_t)(encodedEnd - encodedStart);
-
-        std::vector<uint8_t> indices;
-        if (encodedIndicesLen >= 4 &&
-            (memcmp(encodedIndices, "bvx2", 4) == 0 || memcmp(encodedIndices, "bvx-", 4) == 0 || memcmp(encodedIndices, "bvxn", 4) == 0)) {
-            if (!lzfseDecode(encodedIndices, encodedIndicesLen, indices, err)) return false;
-            if (indices.size() != indexCount) { err = "dmp2 palette index count mismatch"; return false; }
-        } else {
-            indices.assign(indexCount, 0);
-            size_t got = car_lzvn_decode_buffer(indices.data(), indexCount, encodedIndices, encodedIndicesLen);
-            if (got != indexCount) { err = "dmp2 palette lzvn index decode failed"; return false; }
-        }
-
-        result.pixels.assign(indexCount * paletteComponents, 0);
+        if (result.components != 4 || (paletteComponents != 3 && paletteComponents != 4)) { err = "dmp2 palette component count mismatch"; return false; }
+        const size_t paletteBytes = paletteCount * 4;
+        if (paletteBytes > payloadLen) { err = "dmp2 palette header truncated"; return false; }
         const uint8_t* palette = payload;
-        for (size_t i = 0; i < indices.size(); i++) {
-            if (indices[i] >= paletteCount) { err = "dmp2 palette index out of range"; return false; }
-            memcpy(&result.pixels[i * paletteComponents], &palette[(size_t)indices[i] * paletteComponents], paletteComponents);
-        }
+        const uint8_t* remaining = payload + paletteBytes;
+        size_t remainingLen = payloadLen - paletteBytes;
+        const size_t planes = paletteComponents == 3 ? 2 : 1;
+        const size_t maxOut = (size_t)result.width * result.height * planes; // header height = rows per segment
+        uint64_t totalRows = 0;
+        result.pixels.clear();
+        do {
+            if (remainingLen < 4) { err = "dmp2 segment length field truncated"; return false; }
+            const uint32_t encodedBytes = (uint32_t)remaining[0] | ((uint32_t)remaining[1]<<8) |
+                                          ((uint32_t)remaining[2]<<16) | ((uint32_t)remaining[3]<<24);
+            remaining += 4;
+            remainingLen -= 4;
+            if (encodedBytes == 0 || encodedBytes > remainingLen) { err = "dmp2 palette index stream truncated"; return false; }
+            std::vector<uint8_t> decoded;
+            if (!decodeSegment(remaining, encodedBytes, maxOut, decoded, err)) return false;
+            if (decoded.empty() || decoded.size() % (result.width * planes) != 0) { err = "dmp2 palette index count mismatch"; return false; }
+            const size_t count = decoded.size() / planes;
+            const uint8_t* indices = decoded.data() + (planes == 2 ? count : 0);
+            const size_t at = result.pixels.size();
+            result.pixels.resize(at + count * 4);
+            for (size_t i = 0; i < count; i++) {
+                if (indices[i] >= paletteCount) { err = "dmp2 palette index out of range"; return false; }
+                memcpy(&result.pixels[at + i * 4], palette + (size_t)indices[i] * 4, 4);
+                if (planes == 2) result.pixels[at + i * 4 + 3] = decoded[i];
+            }
+            totalRows += count / result.width;
+            remaining += encodedBytes;
+            remainingLen -= encodedBytes;
+        } while (remainingLen != 0);
+        if (totalRows > 0xffff) { err = "dmp2 height exceeds format limit"; return false; }
+        result.height = (uint16_t)totalRows;
         return true;
     }
 
@@ -309,9 +370,8 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
 }
 
 // ---------- legacy deepmap ("dmap", compressionType 10) --------------------
-// Ported from carfile-go's codec/deepmap. Apple's codec is in vImage
-// (vImageDeepmapDecodeStream*), not CoreUI, so this is not checked against
-// Apple's code.
+// Follows vImage (vImageDeepmapDecode): the raw, default, lossless and
+// palette methods, with 256x256 tiles.
 static uint32_t dmapLe32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -319,7 +379,7 @@ static uint32_t dmapLe32(const uint8_t* p) {
 // One container (16-byte header + "dmap" blob) covering width x height.
 static bool decodeDmap(const uint8_t* src, size_t len, uint32_t width, uint32_t height,
                        DeepMap2Bitmap& out, std::string& err) {
-    if (len < 28 || memcmp(src + 16, "dmap", 4) != 0) { err = "invalid dmap container"; return false; }
+    if (len < 24 || memcmp(src + 16, "dmap", 4) != 0) { err = "invalid dmap container"; return false; }
     if (dmapLe32(src + 8) > len - 16) { err = "dmap container truncated"; return false; }
     len = 16 + (size_t)dmapLe32(src + 8);
 
@@ -329,25 +389,25 @@ static bool decodeDmap(const uint8_t* src, size_t len, uint32_t width, uint32_t 
     out.width = (uint16_t)width; out.height = (uint16_t)height; out.components = format;
     out.pixels.assign((size_t)width * height * comps, 0);
 
-    if (method == 1) { // raw
-        if (len - 28 != out.pixels.size()) { err = "dmap raw size mismatch"; return false; }
-        memcpy(out.pixels.data(), src + 28, out.pixels.size());
+    if (method == 1) { // raw pixels follow the 8-byte dmap header
+        if (len - 24 < out.pixels.size()) { err = "dmap raw data truncated"; return false; }
+        memcpy(out.pixels.data(), src + 24, out.pixels.size());
         return true;
     }
     if (method < 1 || method > 4) { err = "unsupported dmap method " + std::to_string(method); return false; }
+    if (len < 28) { err = "dmap container truncated"; return false; }
 
     size_t pos = 28;
     uint32_t segLen = dmapLe32(src + 24);
     const uint8_t* palette = nullptr;
-    size_t paletteCount = 0, palComps = 0;
-    if (method == 4) { // palette: table, then the first segment's length
-        paletteCount = segLen & 0xffff;
-        palComps = segLen >> 16;
-        if (palComps == 0) palComps = comps - 1;
-        if (paletteCount == 0 || paletteCount > 256 || palComps > comps ||
-            paletteCount * comps + 4 > len - pos) { err = "invalid dmap palette"; return false; }
+    size_t paletteCount = 0;
+    if (method == 4) { // palette: u32 count, 4-byte entries, then the tiles
+        paletteCount = segLen;
+        if (comps != 4 || paletteCount == 0 || paletteCount > 256 || paletteCount * 4 + 4 > len - pos) {
+            err = "invalid dmap palette"; return false;
+        }
         palette = src + pos;
-        pos += paletteCount * comps;
+        pos += paletteCount * 4;
         segLen = dmapLe32(src + pos);
         pos += 4;
     }
@@ -369,7 +429,7 @@ static bool decodeDmap(const uint8_t* src, size_t len, uint32_t width, uint32_t 
 
             size_t need = count * comps;                                       // method 3
             if (method == 2) need = count + th + 2 * (comps - 1) * count;      // alpha, predictors, planes
-            if (method == 4) need = count * (1 + comps - palComps);            // planes, indices
+            if (method == 4) need = count * 2;                                 // alpha, indices
 
             std::vector<uint8_t> seg, tile;
             if (!decodeSegment(src + pos, segLen, need + 16, seg, err)) return false;
@@ -381,13 +441,12 @@ static bool decodeDmap(const uint8_t* src, size_t len, uint32_t width, uint32_t 
             } else if (method == 3) {
                 tile.swap(seg);
             } else {
-                const size_t sep = comps - palComps;
-                tile.resize(count * comps);
+                tile.resize(count * 4);
                 for (size_t i = 0; i < count; i++) {
-                    const uint8_t index = seg[count * sep + i];
+                    const uint8_t index = seg[count + i];
                     if (index >= paletteCount) { err = "dmap palette index out of range"; return false; }
-                    memcpy(&tile[i * comps], palette + index * comps, comps);
-                    for (size_t c = 0; c < sep; c++) tile[i * comps + palComps + c] = seg[c * count + i];
+                    memcpy(&tile[i * 4], palette + (size_t)index * 4, 3);
+                    tile[i * 4 + 3] = seg[i];
                 }
             }
             for (uint32_t row = 0; row < th; row++)

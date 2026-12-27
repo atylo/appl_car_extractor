@@ -12,6 +12,9 @@ struct DeepMap2Bitmap {
     uint16_t width = 0;
     uint16_t height = 0;
     uint8_t components = 0;
+    // Pixel format 20 (RGBW): 4 little-endian u16 per pixel, R,G,B,A,
+    // premultiplied, 0..65535. Otherwise 1 byte per component.
+    bool wide = false;
     std::vector<uint8_t> pixels;
 };
 

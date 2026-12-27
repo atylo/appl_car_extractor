@@ -1,5 +1,5 @@
 @echo off
-set PATH=C:\w64devkit\bin;%SystemRoot%\system32
+set PATH=C:\Apps\w64devkit\bin;%SystemRoot%\system32
 echo Starting build
 gcc -O2 -ffunction-sections -fdata-sections -c lzfse_src/lzfse_decode.c -o lzfse_decode.o
 gcc -O2 -ffunction-sections -fdata-sections -c lzfse_src/lzfse_decode_base.c -o lzfse_decode_base.o

@@ -57,12 +57,17 @@
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "extra_src/stb_image_write.h"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#include "extra_src/stb_image.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <vector>
+#include <cmath>
 #include <map>
 #include <string>
 #include <iostream>
@@ -307,9 +312,93 @@ static std::vector<KV> walkTree(uint32_t treeBlockIndex) {
 // so channels alone is enough to pick RGBA vs gray+alpha.
 static bool writePNG(const std::string& path, uint32_t w, uint32_t h,
                       uint8_t /*colorType*/, uint8_t channels, const std::vector<uint8_t>& pixels) {
-    if (w == 0 || h == 0) return false;
+    if (w == 0 || h == 0 || pixels.size() < (size_t)w * h * channels) return false;
+    // Stored pixels are premultiplied (alpha is the last channel); PNG
+    // requires straight alpha.
+    std::vector<uint8_t> straight(pixels.begin(), pixels.begin() + (size_t)w * h * channels);
+    for (size_t i = 0; i < straight.size(); i += channels) {
+        const uint32_t a = straight[i + channels - 1];
+        if (a == 255) continue;
+        for (int ch = 0; ch < channels - 1; ch++) {
+            const uint32_t v = straight[i + ch];
+            straight[i + ch] = (uint8_t)(a ? std::min<uint32_t>(255, (v * 255 + a / 2) / a) : 0);
+        }
+    }
     return stbi_write_png(path.c_str(), (int)w, (int)h, (int)channels,
-                           pixels.data(), (int)(w * channels)) != 0;
+                           straight.data(), (int)(w * channels)) != 0;
+}
+
+static void putBE32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back((uint8_t)(x >> 24)); v.push_back((uint8_t)(x >> 16));
+    v.push_back((uint8_t)(x >> 8));  v.push_back((uint8_t)x);
+}
+
+static void putChunk(std::vector<uint8_t>& png, const char* type, const uint8_t* data, size_t len) {
+    putBE32(png, (uint32_t)len);
+    const size_t start = png.size();
+    png.insert(png.end(), type, type + 4);
+    if (len) png.insert(png.end(), data, data + len);
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = start; i < png.size(); i++) {
+        crc ^= png[i];
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
+    }
+    putBE32(png, ~crc);
+}
+
+// 16-bit PNG (stb_image_write only does 8-bit, but its zlib compressor is
+// reused). Input is premultiplied; PNG requires straight alpha.
+static bool writePNG16(const std::string& path, uint32_t w, uint32_t h, int bytesPerPixel,
+                       const std::vector<uint8_t>& pixels) {
+    const int channels = bytesPerPixel / 2; // 4 = RGBA, 2 = gray+alpha
+    const size_t rowBytes = (size_t)w * bytesPerPixel;
+    if (w == 0 || h == 0 || pixels.size() < rowBytes * h || (rowBytes + 1) * h > 0x7FFFFFFF) return false;
+
+    std::vector<uint8_t> filtered, prev(rowBytes, 0), cur(rowBytes);
+    filtered.reserve((rowBytes + 1) * h);
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t* in = pixels.data() + rowBytes * y;
+        for (size_t x = 0; x < w; x++) {
+            const uint8_t* p = in + x * bytesPerPixel;
+            const uint32_t a = le16(p + bytesPerPixel - 2);
+            for (int ch = 0; ch < channels; ch++) {
+                uint32_t v = le16(p + ch * 2);
+                if (ch != channels - 1) v = a ? (uint32_t)std::min<uint64_t>(65535, ((uint64_t)v * 65535 + a / 2) / a) : 0;
+                cur[x * bytesPerPixel + ch * 2] = (uint8_t)(v >> 8);
+                cur[x * bytesPerPixel + ch * 2 + 1] = (uint8_t)v;
+            }
+        }
+        filtered.push_back(2); // "Up" filter
+        for (size_t i = 0; i < rowBytes; i++) filtered.push_back((uint8_t)(cur[i] - prev[i]));
+        prev = cur;
+    }
+
+    int zlen = 0;
+    unsigned char* z = stbi_zlib_compress(filtered.data(), (int)filtered.size(), &zlen, 8);
+    if (!z) return false;
+
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    std::vector<uint8_t> ihdr;
+    putBE32(ihdr, w); putBE32(ihdr, h);
+    ihdr.insert(ihdr.end(), {16, (uint8_t)(channels == 4 ? 6 : 4), 0, 0, 0});
+    putChunk(png, "IHDR", ihdr.data(), ihdr.size());
+    putChunk(png, "IDAT", z, (size_t)zlen);
+    putChunk(png, "IEND", nullptr, 0);
+    free(z);
+
+    std::ofstream out(path, std::ios::binary);
+    out.write((const char*)png.data(), (std::streamsize)png.size());
+    return (bool)out;
+}
+
+// IEEE half float -> 0..65535, clamped to 0..1.
+static uint16_t halfToU16(uint32_t h) {
+    if (h & 0x8000) return 0;
+    const int exp = (h >> 10) & 31;
+    const int man = h & 1023;
+    if (exp == 31) return man ? 0 : 65535;
+    const float f = exp ? std::ldexp((float)(man + 1024), exp - 25) : std::ldexp((float)man, -24);
+    return f >= 1.0f ? 65535 : (uint16_t)(f * 65535.0f + 0.5f);
 }
 
 static std::string sanitize(std::string s) {
@@ -339,16 +428,15 @@ static size_t decodeCompressed(uint32_t compressionType, uint8_t* dst, size_t ds
 //   colorCount * 4-byte entries stored [A,R,G,B], then the index rows.
 // Indices are 1/2/4/8/16 bits wide and fill each little-endian 16-bit word
 // from its MSB down. Every row is padded to a whole number of those words.
-// Only the BGRA pixel format is handled; CoreUI also has an RGBW variant
-// (8-byte entries), which is not implemented here.
-// Output is this tool's internal B,G,R,A-per-pixel convention.
+// RGBW (wide) uses 8-byte entries and outputs 16-bit R,G,B,A instead.
+// Otherwise output is this tool's internal B,G,R,A-per-pixel convention.
 static bool decodePaletteImg(const uint8_t* src, size_t srcLen, uint32_t width, uint32_t height,
-                             std::vector<uint8_t>& outBGRA, std::string& err) {
+                             std::vector<uint8_t>& outBGRA, std::string& err, bool wide = false) {
     if (width == 0 || height == 0) { err = "bad dimensions"; return false; }
 
     // lzfse_decode_buffer returns the buffer size when the output does not
     // fit, so grow and retry until the real end of the stream is reached.
-    size_t headroom = (size_t)width * height * 2 + 4096 * 4 + 4096;
+    size_t headroom = (size_t)width * height * 2 + 4096 * 8 + 4096;
     const size_t maxHeadroom = headroom * 8 + (16ull << 20);
     std::vector<uint8_t> decoded;
     size_t got = 0;
@@ -369,21 +457,69 @@ static bool decodePaletteImg(const uint8_t* src, size_t srcLen, uint32_t width, 
     while ((1u << bits) < colorCount) bits *= 2;
 
     const size_t rowBytes = (((size_t)width * bits + 15) / 16) * 2;
-    const size_t dataStart = 10 + (size_t)colorCount * 4;
+    const size_t entryBytes = wide ? 8 : 4;
+    const size_t dataStart = 10 + (size_t)colorCount * entryBytes;
     if (got < dataStart || (got - dataStart) / rowBytes < height) { err = "index data truncated"; return false; }
 
     const uint32_t mask = (1u << bits) - 1;
-    outBGRA.resize((size_t)width * height * 4);
+    outBGRA.resize((size_t)width * height * entryBytes);
     uint8_t* out = outBGRA.data();
     for (uint32_t y = 0; y < height; y++) {
         const uint8_t* row = d + dataStart + (size_t)y * rowBytes;
-        for (uint32_t x = 0; x < width; x++, out += 4) {
+        for (uint32_t x = 0; x < width; x++, out += entryBytes) {
             const size_t bit = (size_t)x * bits;
             const uint32_t word = le16(row + (bit / 16) * 2);
             const uint32_t idx = (word >> (16 - bit % 16 - bits)) & mask;
             if (idx >= colorCount) { err = "palette index out of range"; return false; }
-            const uint8_t* c = d + 10 + (size_t)idx * 4; // [A,R,G,B]
+            const uint8_t* c = d + 10 + (size_t)idx * entryBytes;
+            if (wide) { // four u16 B,G,R,A in 1/10000 -> R,G,B,A 0..65535
+                const int order[4] = {2, 1, 0, 3};
+                for (int i = 0; i < 4; i++) {
+                    const uint32_t v = std::min<uint32_t>(10000, le16(c + order[i] * 2));
+                    const uint32_t s16 = (v * 65535 + 5000) / 10000;
+                    out[i * 2] = (uint8_t)s16; out[i * 2 + 1] = (uint8_t)(s16 >> 8);
+                }
+                continue;
+            }
+            // [A,R,G,B]
             out[0] = c[3]; out[1] = c[2]; out[2] = c[1]; out[3] = c[0];
+        }
+    }
+    return true;
+}
+
+// ---------- RLE (compressionType 1) --------------------------------------
+// Follows CoreUI's pk_decompressData / __decompressRLE8/16/32.
+//   u32 type, u32 width, u32 height, u32 rowOffset[height] (from the start)
+// Each row is a series of runs: u32 word, low 24 bits = count in units. Top
+// byte 0x80 = one unit repeated, otherwise `count` literal units. The unit is
+// 1, 2 or 4 bytes (type < 3, 3, > 3); types 5 and 6 use 2 and 4 units per pixel.
+static bool decodeRLE(const uint8_t* src, size_t srcLen, uint32_t width, uint32_t height, size_t bytesPerPixel,
+                      std::vector<uint8_t>& out, std::string& err) {
+    if (srcLen < 12 || width == 0 || height == 0) { err = "RLE: bad header"; return false; }
+    const uint32_t type = le32(src);
+    const size_t unit = type < 3 ? 1 : type == 3 ? 2 : 4;
+    const size_t unitsPerPixel = type == 5 ? 2 : type == 6 ? 4 : 1;
+    if (unit * unitsPerPixel != bytesPerPixel) { err = "RLE: type " + std::to_string(type) + " does not match pixelFormat"; return false; }
+    if ((srcLen - 12) / 4 < height) { err = "RLE: row table truncated"; return false; }
+
+    const size_t rowUnits = (size_t)width * unitsPerPixel;
+    out.assign(rowUnits * unit * height, 0);
+    for (uint32_t y = 0; y < height; y++) {
+        size_t pos = le32(src + 12 + (size_t)y * 4);
+        uint8_t* dst = out.data() + (size_t)y * rowUnits * unit;
+        for (size_t x = 0; x < rowUnits; ) {
+            if (pos > srcLen || srcLen - pos < 4) { err = "RLE: row truncated"; return false; }
+            const uint32_t word = le32(src + pos);
+            pos += 4;
+            const size_t count = word & 0xFFFFFF;
+            const bool repeat = (word >> 24) == 0x80;
+            const size_t bytes = repeat ? unit : count * unit;
+            if (count == 0 || bytes > srcLen - pos) { err = "RLE: bad run"; return false; }
+            const size_t n = std::min(count, rowUnits - x);
+            for (size_t i = 0; i < n; i++) memcpy(dst + (x + i) * unit, src + pos + (repeat ? 0 : i * unit), unit);
+            pos += bytes;
+            x += count;
         }
     }
     return true;
@@ -400,7 +536,9 @@ static bool decodePaletteImg(const uint8_t* src, size_t srcLen, uint32_t width, 
 
 struct DecodedPixels {
     uint32_t width = 0, height = 0;
-    int components = 0; // 4 = B,G,R,A per pixel; 2 = gray,alpha per pixel
+    int components = 0; // bytes per pixel: 4 = B,G,R,A; 2 = gray,alpha
+    // 16-bit premultiplied little-endian samples: 8 = R,G,B,A; 4 = gray,alpha
+    bool deep = false;
     std::vector<uint8_t> pixels; // tightly packed, no row padding
 };
 
@@ -418,6 +556,166 @@ static bool decodeDeepmapCELM(const uint8_t* rdata, size_t renditionLen, uint32_
     if (le32(rdata + 8) == (uint32_t)RenditionCompressionType::DeepMapLZFSE)
         return deepmapDecode(rdata + 16, len, width, height, out, err);
     return deepmap2Decode(rdata + 16, len, out, err);
+}
+
+// ---------- JPEG + LZFSE alpha (compressionType 5) -----------------------
+// Follows CoreUI's CUIUncompressJPEGandLZFSEInfoData:
+//   u32 ?, u32 flags (must be 0), u32 alphaLen, u32 alphaRowBytes, u32 jpegLen,
+//   LZFSE alpha plane, JPEG. The JPEG colour is premultiplied.
+struct JpegWithAlpha {
+    const uint8_t* jpeg = nullptr;
+    size_t jpegLen = 0, stride = 0;
+    std::vector<uint8_t> alpha; // empty when the image is fully opaque
+};
+
+static bool parseJpegAlpha(const uint8_t* d, size_t len, uint32_t width, uint32_t height,
+                           JpegWithAlpha& out, std::string& err) {
+    if (len < 20 || le32(d + 4) != 0) { err = "JPEG: bad header"; return false; }
+    const size_t alphaLen = le32(d + 8), jpegLen = le32(d + 16);
+    out.stride = le32(d + 12);
+    if (alphaLen > len - 20 || jpegLen > len - 20 - alphaLen || jpegLen == 0) { err = "JPEG: truncated"; return false; }
+    out.jpeg = d + 20 + alphaLen;
+    out.jpegLen = jpegLen;
+    if (alphaLen == 0) return true;
+
+    const size_t need = out.stride * (size_t)height;
+    if (width == 0 || height == 0 || out.stride < width || need > (1u << 30)) { err = "JPEG: bad alpha geometry"; return false; }
+    std::vector<uint8_t> plane(need + 1);
+    if (lzfse_decode_buffer(plane.data(), plane.size(), d + 20, alphaLen, nullptr) != need) { err = "JPEG: alpha decode failed"; return false; }
+    for (uint32_t y = 0; y < height; y++)
+        for (uint32_t x = 0; x < width; x++)
+            if (plane[(size_t)y * out.stride + x] != 255) { out.alpha = std::move(plane); return true; }
+    return true;
+}
+
+// ---------- Blurred / radiosity (compressionType 6) ----------------------
+// Follows CoreUI's decodeRadiosity:
+//   u16 width, u16 height, u16 factor, u16 ?, f32 sharpness,
+//   low-resolution grid of 4 x s16 (1/64 units) per cell.
+// The grid is upscaled by `factor` with a 3-tap filter, rows then columns.
+static bool decodeRadiosity(const uint8_t* d, size_t len, uint32_t width, uint32_t height,
+                            std::vector<uint8_t>& out, std::string& err) {
+    if (len < 12) { err = "blurred: short header"; return false; }
+    const uint32_t w = le16(d), h = le16(d + 2), factor = le16(d + 4);
+    if (w != width || h != height || w == 0 || h == 0) { err = "blurred: size mismatch"; return false; }
+    if (factor == 0 || factor > 4096 || (factor & (factor - 1))) { err = "blurred: bad factor"; return false; }
+    uint32_t shift = 0;
+    while ((1u << shift) < factor) shift++;
+    const size_t lw = (w + factor - 1) >> shift, lh = (h + factor - 1) >> shift;
+    if ((len - 12) / 8 < lw * lh) { err = "blurred: grid truncated"; return false; }
+    float sharp;
+    memcpy(&sharp, d + 8, 4);
+
+    std::vector<float> weight(factor * 3);
+    const double half = factor * 0.5, s0 = sharp;
+    for (uint32_t i = 0; i < factor; i++) {
+        const double t = (i + 0.5 - half) / half, t2 = t * t, t3 = t2 * t;
+        weight[i * 3 + 0] = (float)(s0 * ((t2 - t3 + t - 1.0) * 0.5) + (3 * t3 - 2 * t2 - 5 * t + 4.0) * 0.125);
+        weight[i * 3 + 1] = (float)(s0 * (1.0 - t2) + t2 * 0.5);
+        weight[i * 3 + 2] = (float)((t3 + t2 - t - 1.0) * 0.5 * s0 + (-3 * t3 - 2 * t2 + 5 * t + 4.0) * 0.125);
+    }
+
+    const size_t rowValues = (size_t)w * 4;
+    std::vector<float> rows(rowValues * lh, 0.0f), acc(rowValues);
+    for (size_t y = 0; y < lh; y++) {
+        for (size_t x = 0; x < w; x++) {
+            const size_t cell = x >> shift;
+            const float* k = &weight[(x & (factor - 1)) * 3];
+            float* dst = &rows[y * rowValues + x * 4];
+            for (int tap = -1; tap <= 1; tap++) {
+                if ((tap < 0 && cell == 0) || (tap > 0 && cell + 1 >= lw)) continue;
+                const uint8_t* src = d + 12 + (y * lw + cell + tap) * 8;
+                for (int ch = 0; ch < 4; ch++) dst[ch] += (int16_t)le16(src + ch * 2) * 0.015625f * k[tap + 1];
+            }
+        }
+    }
+    out.resize(rowValues * h);
+    for (size_t y = 0; y < h; y++) {
+        const size_t cell = y >> shift;
+        const float* k = &weight[(y & (factor - 1)) * 3];
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        for (int tap = -1; tap <= 1; tap++) {
+            if ((tap < 0 && cell == 0) || (tap > 0 && cell + 1 >= lh)) continue;
+            const float* src = &rows[(cell + tap) * rowValues];
+            for (size_t i = 0; i < rowValues; i++) acc[i] += src[i] * k[tap + 1];
+        }
+        for (size_t i = 0; i < rowValues; i++) {
+            const int v = (int)(acc[i] + 0.5f);
+            out[y * rowValues + i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+    }
+    return true;
+}
+
+// ---------- ATEC -> DDS --------------------------------------------------
+// ATEC header (16 bytes): magic, block x/y/z, u24 width, u24 height,
+// u24 format. Format 42 holds BC7 blocks; they are copied unchanged into a
+// DX10-style DDS marked sRGB with premultiplied alpha. Returns false for
+// anything else, which is then saved as .atec.
+static bool atecToDds(const std::vector<uint8_t>& in, std::vector<uint8_t>& dds) {
+    if (in.size() < 16 || memcmp(in.data(), "ATEC", 4) != 0) return false;
+    auto u24 = [&](size_t at) { return (uint32_t)(in[at] | (in[at + 1] << 8) | (in[at + 2] << 16)); };
+    const uint32_t width = u24(7), height = u24(10);
+    if (in[4] != 4 || in[5] != 4 || u24(13) != 42 || width == 0 || height == 0) return false;
+    const uint64_t size = (uint64_t)((width + 3) / 4) * ((height + 3) / 4) * 16;
+    if (size != in.size() - 16) return false;
+
+    uint32_t head[37] = {0}; // "DDS ", DDS_HEADER (31), DDS_HEADER_DXT10 (5)
+    head[0] = 0x20534444;
+    head[1] = 124;
+    head[2] = 0x81007;          // caps, height, width, pixel format, linear size
+    head[3] = height;
+    head[4] = width;
+    head[5] = (uint32_t)size;
+    head[19] = 32;              // DDS_PIXELFORMAT size
+    head[20] = 0x4;             // FourCC
+    head[21] = 0x30315844;      // "DX10"
+    head[27] = 0x1000;          // texture
+    head[32] = 99;              // DXGI_FORMAT_BC7_UNORM_SRGB
+    head[33] = 3;               // 2D texture
+    head[35] = 1;               // array size
+    head[36] = 2;               // premultiplied alpha
+    dds.clear();
+    for (uint32_t v : head)
+        for (int i = 0; i < 4; i++) dds.push_back((uint8_t)(v >> (i * 8)));
+    dds.insert(dds.end(), in.begin() + 16, in.end());
+    return true;
+}
+
+// LZFSE, LZVN and zip payloads. As in CoreUI, they are split into KCBC chunks
+// only when CELM flags bit 0 is set (the length field is then the chunk
+// count); otherwise the payload is a single stream of that many bytes.
+static bool readCelmStream(uint32_t type, const uint8_t* rdata, size_t renditionLen, uint32_t width,
+                           uint32_t height, size_t bpp, std::vector<uint8_t>& out, std::string& err) {
+    const bool chunked = (le32(rdata + 4) & 1) != 0;
+    const uint32_t lengthField = le32(rdata + 12);
+    const uint32_t chunks = chunked ? lengthField : 1;
+    size_t cursor = 16;
+    out.clear();
+    for (uint32_t i = 0; i < chunks; i++) {
+        uint32_t rows = height;
+        size_t size = lengthField;
+        if (chunked) { // "KCBC", 8 bytes, u32 rows, u32 compressed size
+            if (renditionLen - cursor < 20) { err = "bad KCBC chunk data"; return false; }
+            rows = le32(rdata + cursor + 12);
+            size = le32(rdata + cursor + 16);
+            cursor += 20;
+        }
+        if (size > renditionLen - cursor || rows > height) { err = "bad pixel data"; return false; }
+
+        const size_t tight = (size_t)width * rows * bpp;
+        size_t got = 0, cap = tight + (size_t)rows * 64 + 4096;
+        std::vector<uint8_t> buf;
+        for (int attempt = 0; attempt < 5; attempt++, cap *= 2) { // rows may be padded
+            buf.resize(cap);
+            got = decodeCompressed(type, buf.data(), cap, rdata + cursor, size);
+            if (got != 0 && got < cap) break;
+        }
+        if (got == 0 || got >= cap || got < tight) { err = "decompression failed"; return false; }
+        out.insert(out.end(), buf.begin(), buf.begin() + got);
+        cursor += size;
+    }
+    return true;
 }
 
 static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& out, std::string& err) {
@@ -442,6 +740,13 @@ static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& o
     int bpp = 0;
     if (strcmp(pixFmt, "ARGB") == 0) bpp = 4;
     else if (strcmp(pixFmt, "GA8 ") == 0 || strcmp(pixFmt, "GA8") == 0) bpp = 2;
+    else if (strcmp(pixFmt, "RGBW") == 0) bpp = 8;
+    else if (strcmp(pixFmt, "GA16") == 0) bpp = 4;
+    else if (strcmp(pixFmt, "RGB5") == 0) bpp = 2; // x1R5G5B5, expanded below
+    const bool deep = strcmp(pixFmt, "RGBW") == 0 || strcmp(pixFmt, "GA16") == 0;
+    // As in CoreUI, the csiheader colour space ID decides whether the
+    // samples are half floats.
+    const uint32_t colorSpace = le32(v + 28) & 0xF;
 
     uint32_t compressionType = le32(rdata + 8);
     uint32_t rawLenField = le32(rdata + 12);
@@ -450,20 +755,55 @@ static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& o
         compressionType == (uint32_t)RenditionCompressionType::DeepMapLZFSE) {
         DeepMap2Bitmap dm2; std::string dm2Err;
         if (!decodeDeepmapCELM(rdata, renditionLen, width, height, dm2, dm2Err)) { err = compressionName(compressionType) + ": " + dm2Err; return false; }
-        size_t need = (size_t)dm2.width * dm2.height * dm2.components;
+        if (dm2.wide != (strcmp(pixFmt, "RGBW") == 0) || strcmp(pixFmt, "GA16") == 0) { err = "deepmap: unsupported pixelFormat"; return false; }
+        const int pixelBytes = dm2.components * (dm2.wide ? 2 : 1);
+        size_t need = (size_t)dm2.width * dm2.height * pixelBytes;
         if (dm2.width == 0 || dm2.height == 0 || dm2.pixels.size() < need) { err = "deepmap2 size mismatch"; return false; }
-        out.width = dm2.width; out.height = dm2.height; out.components = dm2.components;
+        out.width = dm2.width; out.height = dm2.height; out.components = pixelBytes;
+        out.deep = dm2.wide;
         out.pixels.assign(dm2.pixels.begin(), dm2.pixels.begin() + need);
+        return true;
+    }
+
+    if (compressionType == (uint32_t)RenditionCompressionType::JPEGLZFSE) {
+        JpegWithAlpha parts;
+        if (bpp != 4) { err = std::string("JPEG: unsupported pixelFormat(") + pixFmt + ")"; return false; }
+        if (!parseJpegAlpha(rdata + 16, renditionLen - 16, width, height, parts, err)) return false;
+        int w = 0, h = 0, comp = 0;
+        unsigned char* rgb = stbi_load_from_memory(parts.jpeg, (int)parts.jpegLen, &w, &h, &comp, 3);
+        if (!rgb || (uint32_t)w != width || (uint32_t)h != height) { stbi_image_free(rgb); err = "JPEG: image decode failed or size mismatch"; return false; }
+        out.width = width; out.height = height; out.components = 4;
+        out.pixels.resize((size_t)width * height * 4);
+        for (size_t y = 0; y < height; y++) {
+            for (size_t x = 0; x < width; x++) {
+                const unsigned char* in = rgb + (y * width + x) * 3;
+                uint8_t* px = out.pixels.data() + (y * width + x) * 4;
+                const uint8_t a = parts.alpha.empty() ? 255 : parts.alpha[y * parts.stride + x];
+                // Colour is clipped to alpha, as vImageClipToAlpha does.
+                px[0] = std::min<uint8_t>(in[2], a); px[1] = std::min<uint8_t>(in[1], a);
+                px[2] = std::min<uint8_t>(in[0], a); px[3] = a;
+            }
+        }
+        stbi_image_free(rgb);
+        return true;
+    }
+
+    if (compressionType == (uint32_t)RenditionCompressionType::Blurred) {
+        if (bpp != 4) { err = std::string("blurred: unsupported pixelFormat(") + pixFmt + ")"; return false; }
+        if (!decodeRadiosity(rdata + 16, renditionLen - 16, width, height, out.pixels, err)) return false;
+        out.width = width; out.height = height; out.components = 4;
         return true;
     }
 
     if (compressionType == (uint32_t)RenditionCompressionType::PaletteImg) {
         if (16 + (size_t)rawLenField > renditionLen) { err = "bad pixel data"; return false; }
         if (width == 0 || height == 0) { err = "bad pixel data"; return false; }
-        if (bpp != 4) { err = std::string("palette_img: unsupported pixelFormat(") + pixFmt + ")"; return false; }
+        const bool widePalette = strcmp(pixFmt, "RGBW") == 0;
+        if (bpp != 4 && !widePalette) { err = std::string("palette_img: unsupported pixelFormat(") + pixFmt + ")"; return false; }
         std::vector<uint8_t> palPixels;
-        if (!decodePaletteImg(rdata + 16, rawLenField, width, height, palPixels, err)) return false;
-        out.width = width; out.height = height; out.components = 4;
+        if (!decodePaletteImg(rdata + 16, rawLenField, width, height, palPixels, err, widePalette)) return false;
+        out.width = width; out.height = height; out.components = widePalette ? 8 : 4;
+        out.deep = widePalette;
         out.pixels = std::move(palPixels);
         return true;
     }
@@ -471,7 +811,8 @@ static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& o
     if (compressionType != (uint32_t)RenditionCompressionType::Uncompressed &&
         compressionType != (uint32_t)RenditionCompressionType::LZFSE &&
         compressionType != (uint32_t)RenditionCompressionType::LZVN &&
-        compressionType != (uint32_t)RenditionCompressionType::Zip) {
+        compressionType != (uint32_t)RenditionCompressionType::Zip &&
+        compressionType != (uint32_t)RenditionCompressionType::RLE) {
         err = "compressed(" + compressionName(compressionType) + ") not implemented"; return false;
     }
     if (bpp == 0) { err = "unsupported pixelFormat"; return false; }
@@ -482,35 +823,17 @@ static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& o
     size_t pxLen = 0;
 
     if (compressionType == (uint32_t)RenditionCompressionType::LZFSE ||
-        compressionType == (uint32_t)RenditionCompressionType::LZVN) {
+        compressionType == (uint32_t)RenditionCompressionType::LZVN ||
+        compressionType == (uint32_t)RenditionCompressionType::Zip) {
         if (width == 0 || height == 0) { err = "bad pixel data"; return false; }
-        size_t cursor = 16;
-        for (uint32_t r = 0; r < rawLenField; r++) {
-            if (cursor + 20 > renditionLen) { err = "bad KCBC chunk data"; return false; }
-            uint32_t chunkHeight = (uint32_t)rdata[cursor+12] | ((uint32_t)rdata[cursor+13]<<8) | ((uint32_t)rdata[cursor+14]<<16) | ((uint32_t)rdata[cursor+15]<<24);
-            uint32_t compressedSize = (uint32_t)rdata[cursor+16] | ((uint32_t)rdata[cursor+17]<<8) | ((uint32_t)rdata[cursor+18]<<16) | ((uint32_t)rdata[cursor+19]<<24);
-            cursor += 20;
-            if (cursor + compressedSize > renditionLen) { err = "bad KCBC chunk data"; return false; }
-            size_t chunkTight = (size_t)width * chunkHeight * bpp;
-            size_t chunkHeadroom = chunkTight + (size_t)chunkHeight * 64 + 4096;
-            std::vector<uint8_t> chunkBuf(chunkHeadroom);
-            size_t got = decodeCompressed(compressionType, chunkBuf.data(), chunkHeadroom, rdata + cursor, compressedSize);
-            if (got == 0 || got < chunkTight) { err = "bad KCBC chunk data"; return false; }
-            pixbuf.insert(pixbuf.end(), chunkBuf.begin(), chunkBuf.begin() + got);
-            cursor += compressedSize;
-        }
+        if (!readCelmStream(compressionType, rdata, renditionLen, width, height, (size_t)bpp, pixbuf, err)) return false;
         px = pixbuf.data(); pxLen = pixbuf.size();
     } else if (compressionType == (uint32_t)RenditionCompressionType::Uncompressed) {
         px = rdata + 16; pxLen = rawLenField;
-    } else { // Zip
-        if (width == 0 || height == 0) { err = "bad pixel data"; return false; }
-        size_t tight = (size_t)width * height * bpp;
-        size_t headroom = tight + (size_t)height * 64 + 4096;
-        pixbuf.resize(headroom);
-        size_t got = decodeCompressed(compressionType, pixbuf.data(), headroom, rdata + 16, rawLenField);
-        if (got == 0 || got < tight) { err = "decode failed or too small"; return false; }
-        pixbuf.resize(got);
+    } else if (compressionType == (uint32_t)RenditionCompressionType::RLE) {
+        if (!decodeRLE(rdata + 16, renditionLen - 16, width, height, (size_t)bpp, pixbuf, err)) return false;
         px = pixbuf.data(); pxLen = pixbuf.size();
+
     }
 
     if (width == 0 || height == 0) { err = "bad pixel data"; return false; }
@@ -530,7 +853,33 @@ static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& o
     for (uint32_t y = 0; y < height; y++) {
         memcpy(out.pixels.data() + (size_t)y * width * bpp, px + (size_t)y * stride, (size_t)width * bpp);
     }
-    out.width = width; out.height = height; out.components = bpp;
+    if (strcmp(pixFmt, "RGB5") == 0) {
+        std::vector<uint8_t> bgra((size_t)width * height * 4);
+        for (size_t i = 0; i < (size_t)width * height; i++) {
+            const uint32_t v16 = le16(out.pixels.data() + i * 2);
+            for (int ch = 0; ch < 3; ch++) bgra[i * 4 + ch] = (uint8_t)((((v16 >> (ch * 5)) & 31) * 255 + 15) / 31);
+            bgra[i * 4 + 3] = 255;
+        }
+        out.pixels.swap(bgra);
+        out.components = 4;
+    }
+    if (deep) {
+        bool isFloat = false;
+        if (bpp == 8) {
+            if (colorSpace != 4) { err = "RGBW: unsupported colour space " + std::to_string(colorSpace); return false; }
+            isFloat = true;
+        } else {
+            isFloat = colorSpace == 6;
+        }
+        if (isFloat) {
+            for (size_t i = 0; i + 1 < out.pixels.size(); i += 2) {
+                const uint16_t s = halfToU16(le16(out.pixels.data() + i));
+                out.pixels[i] = (uint8_t)s; out.pixels[i + 1] = (uint8_t)(s >> 8);
+            }
+        }
+        out.deep = true;
+    }
+    out.width = width; out.height = height; out.components = strcmp(pixFmt, "RGB5") == 0 ? 4 : bpp;
     return true;
 }
 
@@ -613,6 +962,7 @@ static bool cropPixelRect(const DecodedPixels& source, const InternalLinkInfo& r
     int64_t y0 = (int64_t)source.height - (int64_t)rect.y - (int64_t)rect.h;
     if (y0 < 0 || (uint64_t)y0 + rect.h > source.height) { err = "rectangle exceeds source height"; return false; }
     out.width = rect.w; out.height = rect.h; out.components = source.components;
+    out.deep = source.deep;
     out.pixels.assign((size_t)rect.w * rect.h * source.components, 0);
     for (uint32_t row = 0; row < rect.h; row++) {
         const uint8_t* srcRow = source.pixels.data() + ((size_t)(y0 + row) * source.width + rect.x) * source.components;
@@ -890,6 +1240,15 @@ int main(int argc, char** argv) {
         if (layout == (uint16_t)RenditionLayoutType::InternalReference) {
             InternalLinkInfo link = findInternalLinkTLV(v, tvlLength);
             if (link.found) {
+                // Some catalogs keep the deployment target (attribute 25) in
+                // the "placeholder" slot (5) of their keys, while links still
+                // name 25. CoreUI appears to drop an attribute missing from
+                // KEYFORMAT; this picks the matching per-target variant.
+                if (std::find(tokens.begin(), tokens.end(), 25u) == tokens.end() &&
+                    std::find(tokens.begin(), tokens.end(), 5u) != tokens.end()) {
+                    for (auto& attr : link.linkedKey)
+                        if (attr.first == 25) attr.first = 5;
+                }
                 int targetIdx = findLinkedRendition(fullKeys, link.linkedKey);
                 if (targetIdx == -1) {
                     skipEntry("internal link: no matching target rendition found");
@@ -916,7 +1275,10 @@ int main(int argc, char** argv) {
                 }
                 std::string outPath;
                 bool wrote = false;
-                if (cropped.components == 4) {
+                if (cropped.deep) {
+                    outPath = uniqueName("png");
+                    wrote = writePNG16(outPath, cropped.width, cropped.height, cropped.components, cropped.pixels);
+                } else if (cropped.components == 4) {
                     std::vector<uint8_t> rgba(cropped.pixels.size());
                     for (size_t i = 0; i < (size_t)cropped.width * cropped.height; i++) {
                         uint8_t b = cropped.pixels[i*4+0], g = cropped.pixels[i*4+1], r = cropped.pixels[i*4+2], a = cropped.pixels[i*4+3];
@@ -1007,17 +1369,93 @@ int main(int argc, char** argv) {
             compressionStr = compressionName(compressionType);
             (void)flags;
 
-            // Only uncompressed, lzfse, lzvn, zip, deepmap2, and
-            // palette-img are implemented (see file header for why the
-            // rest aren't).
+            // Payloads that are files in their own right are written as such.
+            {
+                const uint8_t* body = rdata + 16;
+                const size_t bodyLen = renditionLen - 16;
+                std::vector<uint8_t> fileBytes;
+                std::string fileExt, fileErr;
+                if (compressionType == (uint32_t)RenditionCompressionType::JPEGLZFSE) {
+                    // An opaque image is the JPEG itself; with real alpha it
+                    // is decoded and written as PNG below.
+                    JpegWithAlpha parts;
+                    if (!parseJpegAlpha(body, bodyLen, width, height, parts, fileErr)) { skipEntry(fileErr); continue; }
+                    if (parts.alpha.empty()) { fileBytes.assign(parts.jpeg, parts.jpeg + parts.jpegLen); fileExt = "jpg"; }
+                } else if (compressionType == (uint32_t)RenditionCompressionType::HEVC) {
+                    // u32 ?, u32 length, image file (CoreUI hands it to ImageIO)
+                    if (bodyLen < 8 || le32(body + 4) == 0 || le32(body + 4) > bodyLen - 8) { skipEntry("HEVC: truncated"); continue; }
+                    fileBytes.assign(body + 8, body + 8 + le32(body + 4));
+                    fileExt = "heic";
+                } else if (compressionType == (uint32_t)RenditionCompressionType::ASTC ||
+                           compressionType == (uint32_t)RenditionCompressionType::DXTC) {
+                    // u32 lzfseFlag, u32 packedLen, u32 plainLen, data
+                    if (bodyLen < 12) { skipEntry(compressionStr + ": truncated"); continue; }
+                    const size_t packedLen = le32(body + 4), plainLen = le32(body + 8);
+                    if (plainLen == 0 || plainLen > (1u << 30)) { skipEntry(compressionStr + ": bad length"); continue; }
+                    if (le32(body) != 0) {
+                        if (packedLen > bodyLen - 12) { skipEntry(compressionStr + ": truncated"); continue; }
+                        fileBytes.resize(plainLen + 1);
+                        if (lzfse_decode_buffer(fileBytes.data(), fileBytes.size(), body + 12, packedLen, nullptr) != plainLen) { skipEntry(compressionStr + ": lzfse decode failed"); continue; }
+                        fileBytes.resize(plainLen);
+                    } else {
+                        if (plainLen > bodyLen - 12) { skipEntry(compressionStr + ": truncated"); continue; }
+                        fileBytes.assign(body + 12, body + 12 + plainLen);
+                    }
+                    static const uint8_t astcMagic[4] = {0x13, 0xAB, 0xA1, 0x5C};
+                    if (fileBytes.size() >= 4 && memcmp(fileBytes.data(), astcMagic, 4) == 0) fileExt = "astc";
+                    else if (fileBytes.size() >= 4 && memcmp(fileBytes.data(), "ATEC", 4) == 0) {
+                        std::vector<uint8_t> dds;
+                        if (atecToDds(fileBytes, dds)) { fileBytes.swap(dds); fileExt = "dds"; }
+                        else fileExt = "atec";
+                    }
+                    else fileExt = "bin";
+                }
+                if (!fileExt.empty()) {
+                    std::string outPath = uniqueName(fileExt);
+                    std::ofstream out(outPath, std::ios::binary);
+                    out.write((const char*)fileBytes.data(), (std::streamsize)fileBytes.size());
+                    if (out) extractEntry(outPath);
+                    else skipEntry("file write failed");
+                    continue;
+                }
+            }
+
             if (compressionType != (uint32_t)RenditionCompressionType::Uncompressed &&
                 compressionType != (uint32_t)RenditionCompressionType::LZFSE &&
                 compressionType != (uint32_t)RenditionCompressionType::LZVN &&
                 compressionType != (uint32_t)RenditionCompressionType::Zip &&
+                compressionType != (uint32_t)RenditionCompressionType::RLE &&
+                compressionType != (uint32_t)RenditionCompressionType::JPEGLZFSE &&
+                compressionType != (uint32_t)RenditionCompressionType::Blurred &&
                 compressionType != (uint32_t)RenditionCompressionType::DeepMap2 &&
                 compressionType != (uint32_t)RenditionCompressionType::DeepMapLZFSE &&
                 compressionType != (uint32_t)RenditionCompressionType::PaletteImg) {
                 skipEntry("compressed(" + compressionStr + ") - not implemented");
+                continue;
+            }
+
+            if (strcmp(pixFmt, "RGBW") == 0 || strcmp(pixFmt, "GA16") == 0 || strcmp(pixFmt, "RGB5") == 0 ||
+                compressionType == (uint32_t)RenditionCompressionType::Blurred ||
+                compressionType == (uint32_t)RenditionCompressionType::JPEGLZFSE ||
+                compressionType == (uint32_t)RenditionCompressionType::RLE) {
+                DecodedPixels deepPixels;
+                std::string deepErr;
+                if (!decodeCELMPixels(kv.value, deepPixels, deepErr)) {
+                    skipEntry(compressionStr + " " + pixFmt + ": " + deepErr);
+                    continue;
+                }
+                std::string outPath = uniqueName("png");
+                bool wroteDecoded;
+                if (deepPixels.deep) {
+                    wroteDecoded = writePNG16(outPath, deepPixels.width, deepPixels.height, deepPixels.components, deepPixels.pixels);
+                } else {
+                    if (deepPixels.components == 4) // B,G,R,A -> R,G,B,A
+                        for (size_t i = 0; i < deepPixels.pixels.size(); i += 4) std::swap(deepPixels.pixels[i], deepPixels.pixels[i + 2]);
+                    wroteDecoded = writePNG(outPath, deepPixels.width, deepPixels.height, deepPixels.components == 4 ? 6 : 4,
+                                            (uint8_t)deepPixels.components, deepPixels.pixels);
+                }
+                if (wroteDecoded) extractEntry(outPath);
+                else skipEntry("PNG write failed");
                 continue;
             }
 
@@ -1098,70 +1536,20 @@ int main(int argc, char** argv) {
             if (strcmp(pixFmt, "ARGB") == 0) bpp = 4;
             else if (strcmp(pixFmt, "GA8 ") == 0 || strcmp(pixFmt, "GA8") == 0) bpp = 2;
 
-            if (compressionType == (uint32_t)RenditionCompressionType::LZFSE ||
-                compressionType == (uint32_t)RenditionCompressionType::LZVN) {
-                // KCBC-chunked: rawDataLength is a CHUNK COUNT (confirmed
-                // empirically -- dbg.re describes it as a total byte
-                // length instead, which doesn't match real results). Each
-                // chunk is a 20-byte KCBCChunkHeader (magic[4] +
-                // reserved[8] + chunkHeight[4] + compressedSize[4], the
-                // last field 32 bits per dbg.re -- confirmed independently,
-                // a 16-bit field would truncate chunks over 64KB) followed
-                // by compressedSize bytes of that chunk's own LZFSE/LZVN
-                // stream.
-                if (bpp == 0 || width == 0 || height == 0) {
-                    skipEntry(std::string("compressed(") + compressionStr + ") unsupported pixelFormat(" + pixFmt + ")");
-                    continue;
-                }
-                size_t cursor = 16;
-                bool ok = true;
-                for (uint32_t r = 0; r < rawLenField; r++) {
-                    if (cursor + 20 > renditionLen) { ok = false; break; }
-                    uint32_t chunkHeight = (uint32_t)rdata[cursor+12] | ((uint32_t)rdata[cursor+13]<<8) | ((uint32_t)rdata[cursor+14]<<16) | ((uint32_t)rdata[cursor+15]<<24);
-                    uint32_t compressedSize = (uint32_t)rdata[cursor+16] | ((uint32_t)rdata[cursor+17]<<8) | ((uint32_t)rdata[cursor+18]<<16) | ((uint32_t)rdata[cursor+19]<<24);
-                    cursor += 20;
-                    if (cursor + compressedSize > renditionLen) { ok = false; break; }
-                    size_t chunkTight = (size_t)width * chunkHeight * bpp;
-                    size_t chunkHeadroom = chunkTight + (size_t)chunkHeight * 64 + 4096;
-                    std::vector<uint8_t> chunkBuf(chunkHeadroom);
-                    size_t got = decodeCompressed(compressionType, chunkBuf.data(), chunkHeadroom, rdata + cursor, compressedSize);
-                    if (got == 0 || got < chunkTight) { ok = false; break; }
-                    pixbuf.insert(pixbuf.end(), chunkBuf.begin(), chunkBuf.begin() + got);
-                    cursor += compressedSize;
-                }
-                if (!ok) { skipEntry("bad KCBC chunk data"); continue; }
-                px = pixbuf.data();
-                pxLen = pixbuf.size();
-            } else if (compressionType == (uint32_t)RenditionCompressionType::Uncompressed) {
+            if (compressionType == (uint32_t)RenditionCompressionType::Uncompressed) {
                 if (16 + (size_t)rawLenField > renditionLen) { skipEntry("bad pixel data"); continue; }
                 px = rdata + 16;
                 pxLen = rawLenField;
-            } else { // Zip -- one contiguous deflate/zlib stream, no chunking
-                if (16 + (size_t)rawLenField > renditionLen) { skipEntry("bad pixel data"); continue; }
+            } else { // LZFSE, LZVN, zip
                 if (bpp == 0 || width == 0 || height == 0) {
                     skipEntry(std::string("compressed(") + compressionStr + ") unsupported pixelFormat(" + pixFmt + ")");
                     continue;
                 }
-                size_t tight = (size_t)width * height * bpp;
-                size_t headroom = tight + (size_t)height * 64 + 4096;
-                pixbuf.resize(headroom);
-                int statusZlib = 0, statusRaw = 0;
-                size_t got = car_zip_decode_buffer_diag(pixbuf.data(), headroom, rdata + 16, rawLenField, &statusZlib, &statusRaw);
-                if (got == 0 || got < tight) {
-                    std::cerr << "ZIP DIAG entry '" << baseName << "': rawLenField=" << rawLenField
-                              << " tight=" << tight << " got=" << got
-                              << " statusZlib=" << statusZlib << " statusRaw=" << statusRaw
-                              << " bitmapCount=" << bitmapCount
-                              << " first16bytes=";
-                    for (int i = 0; i < 16 && i < (int)rawLenField; i++) {
-                        char buf[4]; snprintf(buf, sizeof(buf), "%02x ", rdata[16 + i]);
-                        std::cerr << buf;
-                    }
-                    std::cerr << "\n";
-                    skipEntry("compressed(" + compressionStr + ") decode failed or too small");
+                std::string streamErr;
+                if (!readCelmStream(compressionType, rdata, renditionLen, width, height, (size_t)bpp, pixbuf, streamErr)) {
+                    skipEntry("compressed(" + compressionStr + "): " + streamErr);
                     continue;
                 }
-                pixbuf.resize(got);
                 px = pixbuf.data();
                 pxLen = pixbuf.size();
             }
