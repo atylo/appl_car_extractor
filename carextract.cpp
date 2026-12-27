@@ -939,33 +939,43 @@ int main(int argc, char** argv) {
             // which will report an honest "short CELM" as before.
         }
 
-        if (strcmp(pixFmt, "DATA") == 0) {
-            if (renditionLen < 12) { skipEntry("short RAWD"); continue; }
+        // Raw-data renditions (DATA, JPEG, HEIF, PDF, SVG, ...), recognised by
+        // their magic as in CoreUI's _CUIRawDataRendition:
+        // 'RAWD' + u32 flags + u32 length + data. Non-zero flags means the
+        // data is LZFSE-compressed.
+        if (renditionLen >= 12 && memcmp(rdata, "DWAR", 4) == 0) {
+            uint32_t rawFlags = le32(rdata + 4);
             uint32_t rawLen = le32(rdata + 8);
-            if (12 + rawLen > renditionLen) { skipEntry("RAWD length mismatch"); continue; }
-            // Prefer the real original extension (from csimetaName, e.g.
-            // "text.txt") over a generic ".dat" -- niceBase already had its
-            // extension stripped for the base filename, so pull it back
-            // out here specifically for this branch.
+            if (rawLen > renditionLen - 12) { skipEntry("RAWD length mismatch"); continue; }
+            const uint8_t* bytes = rdata + 12;
+            size_t byteCount = rawLen;
+            std::vector<uint8_t> plain;
+            if (rawFlags != 0 && rawLen != 0) {
+                size_t got = 0;
+                for (size_t cap = (size_t)rawLen * 8 + (1u << 20); cap <= (1u << 30); cap *= 4) {
+                    plain.resize(cap);
+                    got = lzfse_decode_buffer(plain.data(), cap, bytes, rawLen, nullptr);
+                    if (got < cap) break;
+                }
+                if (got == 0 || got >= plain.size()) { skipEntry("RAWD lzfse decode failed"); continue; }
+                bytes = plain.data();
+                byteCount = got;
+            }
+            // Prefer the original extension (niceBase has it stripped).
             std::string dataExt = "dat";
+            if (strcmp(pixFmt, "JPEG") == 0) dataExt = "jpg";
+            else if (strcmp(pixFmt, "HEIF") == 0) dataExt = "heic";
+            else if (strcmp(pixFmt, "PDF ") == 0) dataExt = "pdf";
+            else if (strcmp(pixFmt, "SVG ") == 0) dataExt = "svg";
             size_t dot = csimetaName.find_last_of('.');
             if (dot != std::string::npos && dot > 0 && csimetaName.size() - dot >= 2 && csimetaName.size() - dot <= 6) {
-                dataExt = csimetaName.substr(dot + 1);
+                dataExt = sanitize(csimetaName.substr(dot + 1));
             }
             std::string outPath = uniqueName(dataExt);
             std::ofstream out(outPath, std::ios::binary);
-            out.write((const char*)rdata + 12, rawLen);
-            extractEntry(outPath);
-        }
-        else if (strcmp(pixFmt, "JPEG") == 0 || strcmp(pixFmt, "HEIF") == 0) {
-            if (renditionLen < 12) { skipEntry("short RAWD"); continue; }
-            uint32_t rawLen = le32(rdata + 8);
-            if (12 + rawLen > renditionLen) { skipEntry("RAWD length mismatch"); continue; }
-            std::string ext = (strcmp(pixFmt, "JPEG") == 0) ? "jpg" : "heic";
-            std::string outPath = uniqueName(ext);
-            std::ofstream out(outPath, std::ios::binary);
-            out.write((const char*)rdata + 12, rawLen);
-            extractEntry(outPath);
+            out.write((const char*)bytes, (std::streamsize)byteCount);
+            if (out) extractEntry(outPath);
+            else skipEntry("file write failed");
         }
         else if (zeroFmt && layout == (uint16_t)RenditionLayoutType::Color) {
             skipEntry("color rendition (not extracted as image)");
