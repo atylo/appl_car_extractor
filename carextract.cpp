@@ -1,34 +1,18 @@
 // carextract.cpp
 //
-// Extracts images, raw data (PDF/text/binary), and JPEG/HEIF assets from
-// an Apple compiled asset catalog (Assets.car). Two format layers are
-// involved: the outer BOM container (proven big-endian) holds named,
-// tree-indexed blocks; the CAR-specific content inside those blocks
-// (KEYFORMAT, FACETKEYS, csiheader, rendition data) is a separate,
-// little-endian layer built on top. Struct layouts and enum values are
-// cross-checked against blog.timac.org's CAR format writeup and the
-// iineva/bom Go reference implementation.
+// Extracts images, raw data and records from an Apple compiled asset catalog
+// (Assets.car): a big-endian BOM container holding little-endian CAR content.
 //
-// Supported:
-//   - Raw Data / JPEG / HEIF renditions: dumped verbatim
-//   - Uncompressed, LZFSE-, LZVN-, and zip-compressed ARGB/GA8 pixel
-//     renditions (both the simple and row-sliced CUIThemePixelRendition
-//     layouts), decoded to PNG via stb_image_write (public domain,
-//     single header, vendored from https://github.com/nothings/stb)
-//   - LZFSE decoding uses Apple's own unmodified open-source decoder,
-//     vendored from https://github.com/lzfse/lzfse. LZVN decoding uses a
-//     thin wrapper (lzvn_decode_buffer.c) around the low-level lzvn_decode()
-//     from that same repo -- Apple's public API only exposes one-shot LZFSE
-//     decoding, not standalone LZVN, so this wrapper calls the internal
-//     function using the exact calling convention found in LZFSE's own
-//     LZVN sub-block handling code. Zip decoding uses miniz's standalone
-//     tinfl (inflate-only) module, vendored from
-//     https://github.com/richgel999/miniz
+// Behaviour is based on Apple's Bom, CoreUI and vImage libraries (x86_64).
+// Comments name the function a part was checked against; "Unverified" marks
+// what has not been checked against Apple's code.
 //
-// Not implemented (reported per-entry with a reason, never guessed at):
-//   - rle, palette-img, astc, deepmap-lzfse, deepmap-2, and Apple's own
-//     "unknow(10)" compression -- no known public reference exists for
-//     any of these
+// Not implemented: HEVC/ASTC decoding (saved as files), byte-swapped
+// catalogs, BOM trees with inline keys, and layouts without a handler below.
+//
+// Third-party code: LZFSE/LZVN (github.com/lzfse/lzfse), miniz
+// (github.com/richgel999/miniz), stb_image and stb_image_write
+// (github.com/nothings/stb). See deepmap2_decode.cpp for its notice.
 //
 // Build (MinGW64/MSYS2). IMPORTANT: compile the LZFSE/LZVN/miniz .c files
 // with gcc, not g++ -- g++ applies C++ rules even to .c files by default,
@@ -82,9 +66,8 @@ extern "C" {
 
 namespace fs = std::filesystem;
 
-// ---------- CAR/asset-layer enums --------------------------------------
-// Names and values from Apple's CoreUI private framework, as documented
-// publicly by blog.timac.org and the iineva/bom reference implementation.
+// Key attribute numbers. Names follow CoreUI's _CUIThemeAttributeNameToString
+// table for 1-25; the enumerator spellings themselves are ours.
 
 enum class RenditionAttributeType : uint32_t {
     ThemeLook = 0, Element = 1, Part = 2, Size = 3, Direction = 4,
@@ -96,12 +79,10 @@ enum class RenditionAttributeType : uint32_t {
     DisplayGamut = 24, DeploymentTarget = 25,
 };
 
-// Layout type values and names verified against real CoreUI disassembly
-// (dbg.re's "A Deep Dive into Apple's .car File Format", Jan 2026).
-// Layout 1003 (InternalReference) isn't in CoreUI's own gRenditionTypes
-// dispatch table by that dbg.re's account, but it's real and meaningful in
-// files regardless -- always paired with a TLV type-1010 InternalLink
-// entry and zero rendition-data bytes; see findInternalLinkTLV below.
+// Layout values. 6, 7, 9 and 1000-1021 follow the classes picked by CoreUI's
+// +[CUIThemeRendition renditionClassForRenditionType:andPixelFormat:].
+// Unverified: the names of 10-34, and of 1004 (CoreUI uses its default pixel
+// class for it). 1003 is followed through its TLV 1010 record.
 enum class RenditionLayoutType : uint16_t {
     OnePartFixedSize = 10, OnePartTile = 11, OnePartScale = 12,
     ThreePartHTile = 20, ThreePartHScale = 21, ThreePartHUniform = 22,
@@ -112,11 +93,20 @@ enum class RenditionLayoutType : uint16_t {
     InternalReference = 1003,
     PackedImage = 1004, NamedContent = 1005, ThinningPlaceholder = 1006,
     Texture = 1007, TextureImage = 1008, Color = 1009,
-    MultisizeImageSet = 1010, LayerReference = 1011,
-    ContentRendition = 1012, RecognitionObject = 1013,
+    MultisizeImageSet = 1010, ModelAsset = 1011,
+    ModelMesh = 1012, RecognitionObject = 1014, TextStyle = 1015,
+    ModelSubmesh = 1016, SVG = 1017, LayerGroup = 1020,
+    NamedGradient = 1021,
+    Gradient = 6, Effect = 7, Vector = 9,
 };
 
 static std::string layoutName(uint16_t v) {
+    // Names by the class CoreUI picks for each value.
+    switch (v) {
+        case 1002: case 1018: case 1019: return "LayerStack";
+        case 1006: return "ThinningPlaceholder";
+        default: break;
+    }
     switch ((RenditionLayoutType)v) {
         case RenditionLayoutType::OnePartFixedSize:   return "OnePartFixedSize";
         case RenditionLayoutType::OnePartTile:        return "OnePartTile";
@@ -143,15 +133,22 @@ static std::string layoutName(uint16_t v) {
         case RenditionLayoutType::TextureImage:       return "TextureImage";
         case RenditionLayoutType::Color:              return "Color";
         case RenditionLayoutType::MultisizeImageSet:  return "MultisizeImageSet";
-        case RenditionLayoutType::LayerReference:     return "LayerReference";
-        case RenditionLayoutType::ContentRendition:   return "ContentRendition";
-        case RenditionLayoutType::RecognitionObject:  return "RecognitionObject";
+        case RenditionLayoutType::ModelAsset: return "ModelAsset";
+        case RenditionLayoutType::ModelMesh: return "ModelMesh";
+        case RenditionLayoutType::RecognitionObject: return "RecognitionObject";
+        case RenditionLayoutType::TextStyle: return "TextStyle";
+        case RenditionLayoutType::ModelSubmesh: return "ModelSubmesh";
+        case RenditionLayoutType::SVG: return "SVG";
+        case RenditionLayoutType::LayerGroup: return "LayerGroup";
+        case RenditionLayoutType::NamedGradient: return "NamedGradient";
+        case RenditionLayoutType::Gradient: return "Gradient";
+        case RenditionLayoutType::Effect: return "Effect";
+        case RenditionLayoutType::Vector: return "Vector";
         default: { char buf[32]; snprintf(buf, sizeof(buf), "Unknown(0x%x)", v); return buf; }
     }
 }
 
-// Compression type values verified against real CoreUI disassembly
-// (dbg.re's "A Deep Dive into Apple's .car File Format", Jan 2026).
+// Values and names from CoreUI's _CUIConvertCompressionTypeToString.
 enum class RenditionCompressionType : uint32_t {
     Uncompressed = 0, RLE = 1, Zip = 2, LZVN = 3, LZFSE = 4,
     JPEGLZFSE = 5, Blurred = 6, ASTC = 7, PaletteImg = 8,
@@ -401,6 +398,323 @@ static uint16_t halfToU16(uint32_t h) {
     return f >= 1.0f ? 65535 : (uint16_t)(f * 65535.0f + 0.5f);
 }
 
+// ---------- non-image records -> JSON -------------------------------------
+// Colors, named gradients and multisize image sets carry no pixels. The
+// layouts follow CoreUI's _initWithCSIHeader for each class.
+static std::string jsonString(const std::string& in) {
+    std::string o = "\"";
+    for (unsigned char ch : in) {
+        if (ch == '"' || ch == '\\') { o += '\\'; o += (char)ch; }
+        else if (ch < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", ch); o += b; }
+        else o += (char)ch;
+    }
+    return o + "\"";
+}
+
+static std::string jsonNumber(double v, int digits) {
+    if (!std::isfinite(v)) return "null";
+    char b[40];
+    snprintf(b, sizeof(b), "%.*g", digits, v);
+    return b;
+}
+
+static float leFloat(const uint8_t* p) { float f; memcpy(&f, p, 4); return f; }
+
+// 'RLOC', u32 version, u32 flags (low byte: colour space), u32 count,
+// f64 components[count], then optionally a system colour name.
+static bool colorToJson(const uint8_t* d, size_t len, std::string& out) {
+    if (len < 16 || memcmp(d, "RLOC", 4) != 0) return false;
+    const uint32_t flags = le32(d + 8), count = le32(d + 12);
+    if (count > 16 || (len - 16) / 8 < count) return false;
+    const uint32_t id = flags & 0xFF;
+    static const char* const spaces[] = {"sRGB", "sRGB", "GrayGamma2_2", "DisplayP3",
+                                         "ExtendedRangeSRGB", "ExtendedLinearSRGB", "ExtendedGray"};
+    // As in CoreUI, IDs outside the table fall back to sRGB.
+    out = "\"colorSpace\": " + jsonString(spaces[id < 7 ? id : 0]) + ", \"colorSpaceID\": " + std::to_string(id) + ", \"components\": [";
+    for (uint32_t i = 0; i < count; i++) {
+        double v; memcpy(&v, d + 16 + i * 8, 8);
+        out += (i ? ", " : "") + jsonNumber(v, 17);
+    }
+    out += "]";
+    if ((flags & 0x700) == 0x100) { // 'RLOC', u32 1, u32 nameLen, name
+        const size_t at = 16 + (size_t)count * 8;
+        if (len >= at + 12 && memcmp(d + at, "RLOC", 4) == 0 && le32(d + at + 4) == 1) {
+            const size_t n = std::min<size_t>(le32(d + at + 8), len - at - 12);
+            out += ", \"systemColor\": " + jsonString(std::string((const char*)d + at + 12, strnlen((const char*)d + at + 12, n)));
+        }
+    }
+    return true;
+}
+
+// magic ('ARGA', 'ARGG' or 'ARGN' as stored), u32 stopCount, u32 type, more
+// header depending on the magic, then stops: f32 location, u32 len, name.
+static bool gradientToJson(const uint8_t* d, size_t len, std::string& out) {
+    if (len < 16) return false;
+    size_t pos;
+    std::string extra;
+    if (memcmp(d, "ARGG", 4) == 0) {
+        if (len < 32) return false;
+        pos = 32;
+        extra = ", \"start\": [" + jsonNumber(leFloat(d + 16), 9) + ", " + jsonNumber(leFloat(d + 20), 9) +
+                "], \"end\": [" + jsonNumber(leFloat(d + 24), 9) + ", " + jsonNumber(leFloat(d + 28), 9) + "]";
+    } else if (memcmp(d, "ARGA", 4) == 0) {
+        if (len < 20) return false;
+        pos = 20; // CoreUI's loader does not read this value
+        extra = ", \"field0x10\": " + jsonNumber(leFloat(d + 16), 9);
+    } else if (memcmp(d, "ARGN", 4) == 0) {
+        pos = 16;
+    } else {
+        return false;
+    }
+    const uint32_t count = le32(d + 4);
+    out = "\"format\": " + jsonString(std::string((const char*)d, 4)) + ", \"type\": " + std::to_string(le32(d + 8)) + extra + ", \"stops\": [";
+    for (uint32_t i = 0; i < count; i++) {
+        if (len - pos < 8) return false;
+        const float location = leFloat(d + pos);
+        const size_t n = le32(d + pos + 4);
+        if (n > len - pos - 8) return false;
+        out += std::string(i ? ", " : "") + "{\"location\": " + jsonNumber(location, 9) + ", \"color\": " +
+               jsonString(std::string((const char*)d + pos + 8, strnlen((const char*)d + pos + 8, n))) + "}";
+        pos += 8 + n;
+    }
+    out += "]";
+    return true;
+}
+
+// 'SISM', u32 version, u32 count, then {u32 width, u32 height[, u32 index]}.
+// Version 0 has no index field; the position is the index.
+static bool multisizeToJson(const uint8_t* d, size_t len, std::string& out) {
+    if (len < 12 || memcmp(d, "SISM", 4) != 0) return false;
+    const bool hasIndex = le32(d + 4) != 0;
+    const uint32_t count = le32(d + 8);
+    const size_t stride = hasIndex ? 12 : 8;
+    if ((len - 12) / stride < count) return false;
+    out = "\"sizes\": [";
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t* e = d + 12 + i * stride;
+        out += std::string(i ? ", " : "") + "{\"width\": " + std::to_string(le32(e)) + ", \"height\": " + std::to_string(le32(e + 4)) +
+               ", \"index\": " + std::to_string(hasIndex ? le32(e + 8) : i) + "}";
+    }
+    out += "]";
+    return true;
+}
+
+static uint32_t g_coreuiVersion = 0; // from CARHEADER
+
+// Offset of the TLV list in a CSI value of at least 184 bytes.
+static size_t csiTlvStart(const uint8_t* v) { return 180 + 4 * (size_t)le32(v + 172); }
+
+// ---------- TLV-based records -> JSON ------------------------------------
+using NameMap = std::map<uint16_t, std::string>; // identifier -> asset name
+
+// Payload of the first TLV of a type, or nullptr. Same walk and type-1019
+// quirk as findInternalLinkTLV. The caller has bounds-checked the TLV list.
+static const uint8_t* findTlv(const uint8_t* v, uint32_t tvlLength, uint32_t type, size_t& length) {
+    const uint8_t* base = v + csiTlvStart(v);
+    for (size_t pos = 0; pos + 8 <= tvlLength; ) {
+        const uint32_t typ = le32(base + pos);
+        uint32_t len = le32(base + pos + 4);
+        if (typ == 1019 && g_coreuiVersion <= 846) len = 12;
+        if (len > tvlLength - pos - 8) break;
+        if (typ == type) { length = len; return base + pos + 8; }
+        pos += 8 + (size_t)len;
+    }
+    length = 0;
+    return nullptr;
+}
+
+// Rendition key stored as u16 (attribute, value) pairs, ended by attribute 0.
+static std::string keyToJson(const uint8_t* p, size_t len, const NameMap& names) {
+    static const char* const attr[] = {nullptr, "element", "part", "size", "direction", nullptr, "value",
+        "appearance", "dimension1", "dimension2", "state", "layer", "scale", "localization", "presentationState",
+        "idiom", "subtype", "identifier", "previousValue", "previousState", "horizontalSizeClass",
+        "verticalSizeClass", "memoryClass", "graphicsClass", "displayGamut", "deploymentTarget"};
+    std::string out = "{";
+    for (size_t i = 0; i + 4 <= len; i += 4) {
+        const uint16_t a = le16(p + i), value = le16(p + i + 2);
+        if (a == 0) break;
+        if (out.size() > 1) out += ", ";
+        out += jsonString(a < 26 && attr[a] ? std::string(attr[a]) : "attribute" + std::to_string(a)) + ": " + std::to_string(value);
+        if (a == 17) {
+            auto it = names.find(value);
+            if (it != names.end()) out += ", \"asset\": " + jsonString(it->second);
+        }
+    }
+    return out + "}";
+}
+
+static std::string boundedString(const uint8_t* p, size_t len) {
+    return std::string((const char*)p, strnlen((const char*)p, len));
+}
+
+// LayerStack and LayerGroup, after -[_CUILayerStackRendition
+// _initWithCSIHeader:version:]. Each TLV payload is u32 count, u32, records.
+// Field names follow CUIRenditionLayerReference where the type leaves one
+// choice; others are named by their offset.
+static bool layerStackToJson(const uint8_t* v, uint32_t tvl, const NameMap& names, std::string& out) {
+    size_t len = 0;
+    const uint8_t* p = findTlv(v, tvl, 1012, len);
+    const bool legacy = !p; // 1009 is used only when there is no 1012
+    if (legacy) p = findTlv(v, tvl, 1009, len);
+    out = "\"layers\": [";
+    if (p) {
+        if (len < 4) return false;
+        const uint32_t count = le32(p);
+        const size_t head = legacy ? 0x1c : 0x20;
+        size_t pos = 8;
+        for (uint32_t i = 0; i < count; i++) {
+            if (pos > len || len - pos < head) return false;
+            const uint8_t* r = p + pos;
+            const uint32_t keyLen = le32(r + head - 4);
+            if (keyLen > len - pos - head) return false;
+            out += i ? ", {" : "{";
+            if (legacy) {
+                out += "\"frame\": [" + std::to_string(le32(r)) + ", " + std::to_string(le32(r + 4)) + ", " +
+                       std::to_string(le32(r + 8)) + ", " + std::to_string(le32(r + 12)) + "], \"blendMode\": " +
+                       std::to_string(le32(r + 0x10)) + ", \"opacity\": " + jsonNumber(leFloat(r + 0x14), 9);
+            } else {
+                out += "\"fixedFrame\": " + std::string((le32(r) & 1) ? "true" : "false") + ", \"frame\": [" +
+                       std::to_string((int32_t)le32(r + 4)) + ", " + std::to_string((int32_t)le32(r + 8)) + ", " +
+                       std::to_string(le32(r + 12)) + ", " + std::to_string(le32(r + 16)) + "], \"blendMode\": " +
+                       std::to_string(le32(r + 0x14)) + ", \"opacity\": " + jsonNumber(leFloat(r + 0x18), 9);
+            }
+            out += ", \"reference\": " + keyToJson(r + head, keyLen, names) + "}";
+            pos += head + keyLen;
+        }
+    }
+    out += "]";
+
+    if ((p = findTlv(v, tvl, 1020, len)) != nullptr) { // {u32 flags, f32, u32 nameLen, name}
+        if (len < 4) return false;
+        const uint32_t count = le32(p);
+        size_t pos = 8;
+        out += ", \"effects\": [";
+        for (uint32_t i = 0; i < count; i++) {
+            if (pos > len || len - pos < 12) return false;
+            const size_t n = le32(p + pos + 8);
+            if (n > len - pos - 12) return false;
+            out += std::string(i ? ", " : "") + "{\"flags\": " + std::to_string(le32(p + pos)) + ", \"blurStrength\": " +
+                   jsonNumber(leFloat(p + pos + 4), 9) + ", \"gradientOrColorName\": " + jsonString(boundedString(p + pos + 12, n)) + "}";
+            pos += 12 + n;
+        }
+        out += "]";
+    }
+    if ((p = findTlv(v, tvl, 1021, len)) != nullptr) { // 20-byte records
+        if (len < 4) return false;
+        const uint32_t count = le32(p);
+        if (len < 8 || (len - 8) / 20 < count) return false;
+        out += ", \"lighting\": [";
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t* r = p + 8 + (size_t)i * 20;
+            out += std::string(i ? ", " : "") + "{\"flags\": " + std::to_string(le32(r)) + ", \"value0x04\": " +
+                   jsonNumber(leFloat(r + 4), 9) + ", \"shadowStyle\": " + std::to_string(le32(r + 8)) +
+                   ", \"value0x0C\": " + jsonNumber(leFloat(r + 12), 9) + "}";
+        }
+        out += "]";
+    }
+    return true;
+}
+
+// ExternalLink: 'EXLK' (stored "KLXE"), u32, u32 tagCount, then tagCount + 1
+// entries {u32 type, u32 len, string}; the first is the asset pack.
+static bool externalLinkToJson(const uint8_t* d, size_t len, std::string& out) {
+    if (len < 12 || memcmp(d, "KLXE", 4) != 0) return false;
+    const uint32_t tags = le32(d + 8);
+    const uint64_t total = tags == 0xFFFFFFFFu ? 0 : (uint64_t)tags + 1;
+    size_t pos = 12;
+    std::string pack, list;
+    for (uint64_t i = 0; i < total; i++) {
+        if (len - pos < 8) return false;
+        const size_t n = le32(d + pos + 4);
+        if (n > len - pos - 8) return false;
+        const std::string text = jsonString(boundedString(d + pos + 8, n));
+        if (i == 0) pack = text;
+        else list += (list.empty() ? "" : ", ") + text;
+        pos += 8 + n;
+    }
+    out = "\"assetPackIdentifier\": " + (pack.empty() ? std::string("null") : pack) + ", \"tags\": [" + list + "]";
+    return true;
+}
+
+// NameContent: TLV 1013 = u32 count, {u32 len, bytes}.
+static bool nameContentToJson(const uint8_t* v, uint32_t tvl, std::string& out) {
+    size_t len = 0;
+    const uint8_t* p = findTlv(v, tvl, 1013, len);
+    if (!p || len < 4) return false;
+    const uint32_t count = le32(p);
+    size_t pos = 4;
+    out = "\"names\": [";
+    for (uint32_t i = 0; i < count; i++) {
+        if (len - pos < 4) return false;
+        const size_t n = le32(p + pos);
+        if (n > len - pos - 4) return false;
+        out += std::string(i ? ", " : "") + jsonString(boundedString(p + pos + 4, n));
+        pos += 4 + n;
+    }
+    out += "]";
+    return true;
+}
+
+// Texture: 'TXTR', ..., u16 type at 0x14, u16 level count at 0x16, then per
+// level {u32 keyLen, u32, key}.
+static bool textureToJson(const uint8_t* d, size_t len, const NameMap& names, std::string& out) {
+    if (len < 24 || memcmp(d, "RTXT", 4) != 0) return false;
+    const uint16_t count = le16(d + 0x16);
+    out = "\"value0x08\": " + std::to_string(le32(d + 8)) + ", \"value0x0C\": " + std::to_string(le32(d + 12)) +
+          ", \"value0x10\": " + std::to_string(le32(d + 16)) + ", \"type\": " + std::to_string(le16(d + 0x14)) + ", \"levels\": [";
+    size_t pos = 24;
+    for (uint32_t i = 0; i < count; i++) {
+        if (len - pos < 8) return false;
+        const size_t n = le32(d + pos);
+        if (n > len - pos - 8) return false;
+        out += std::string(i ? ", " : "") + keyToJson(d + pos + 8, n, names);
+        pos += 8 + n;
+    }
+    out += "]";
+    return true;
+}
+
+// ModelAsset: 'MODA' (stored "ADOM"), u32, u64 count, {u32 keyLen, key}.
+static bool modelAssetToJson(const uint8_t* d, size_t len, const NameMap& names, std::string& out) {
+    if (len < 16 || memcmp(d, "ADOM", 4) != 0) return false;
+    const uint32_t count = le32(d + 8);
+    if (le32(d + 12) != 0) return false;
+    size_t pos = 16;
+    out = "\"meshes\": [";
+    for (uint32_t i = 0; i < count; i++) {
+        if (len - pos < 4) return false;
+        const size_t n = le32(d + pos);
+        if (n > len - pos - 4) return false;
+        out += std::string(i ? ", " : "") + keyToJson(d + pos + 4, n, names);
+        pos += 4 + n;
+    }
+    out += "]";
+    return true;
+}
+
+// What CoreUI's -[CSIGenerator formatCSIHeader:] stores when it has no name.
+static const char* const kNoName = "CoreStructuredImage";
+
+// File extension for the type identifier in TLV 1005. This table is the
+// tool's own: the identifier comes from the catalog, the mapping does not come
+// from Bom or CoreUI. Unlisted types are saved as .dat.
+static const char* extensionForUti(const std::string& uti) {
+    static const char* const table[][2] = {
+        {"public.json", "json"}, {"com.adobe.pdf", "pdf"}, {"org.webmproject.webp", "webp"},
+        {"public.png", "png"}, {"public.jpeg", "jpg"}, {"public.heic", "heic"}, {"public.tiff", "tiff"},
+        {"com.compuserve.gif", "gif"}, {"public.svg-image", "svg"}, {"public.xml", "xml"},
+        {"public.html", "html"}, {"public.plain-text", "txt"}, {"public.utf8-plain-text", "txt"},
+        {"public.comma-separated-values-text", "csv"}, {"com.apple.property-list", "plist"},
+        {"com.apple.binary-property-list", "plist"}, {"public.zip-archive", "zip"},
+        {"com.pkware.zip-archive", "zip"}, {"public.mp3", "mp3"}, {"com.microsoft.waveform-audio", "wav"},
+        {"public.mpeg-4", "mp4"}, {"com.apple.quicktime-movie", "mov"},
+        {"public.truetype-ttf-font", "ttf"}, {"public.opentype-font", "otf"},
+    };
+    for (auto& row : table)
+        if (uti == row[0]) return row[1];
+    return "dat";
+}
+
 static std::string sanitize(std::string s) {
     for (auto& c : s) if (strchr("\\/:*?\"<>|", c)) c = '_';
     if (s.empty()) s = "unnamed";
@@ -525,14 +839,9 @@ static bool decodeRLE(const uint8_t* src, size_t srcLen, uint32_t width, uint32_
     return true;
 }
 
-// ---------- Internal-link resolution (layout=InternalReference) ---------
-// Support for entries whose own rendition data is empty but which carry a
-// TLV type-1010 entry pointing at a shared "packed atlas" rendition to
-// crop a sub-image out of. Structures and algorithm (including the
-// lower-left-to-upper-left Y-axis flip, which is easy to get backwards)
-// ported from carfile-go's car.go (parseTLVs/parseRenditionKeyTokens) and
-// recover_export.go (decodeInternalReference/findLinkedRendition/
-// keyMatchesTokens/cropPixelRect) -- not derived from prose description.
+// Entries with no data of their own carry a TLV 1010 record: a rectangle and
+// the key of a shared atlas. Record layout from CoreUI's
+// -[_CUIInternalLinkRendition _initWithCSIHeader:version:].
 
 struct DecodedPixels {
     uint32_t width = 0, height = 0;
@@ -728,7 +1037,7 @@ static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& o
     bool zeroFmt = (v[24]==0 && v[25]==0 && v[26]==0 && v[27]==0);
     uint32_t tvlLength = le32(v + 168);
     uint32_t renditionLen = le32(v + 180);
-    size_t renditionStart = 184 + tvlLength;
+    size_t renditionStart = csiTlvStart(v) + tvlLength;
     if (renditionStart + renditionLen > value.size()) { err = "truncated rendition data"; return false; }
     const uint8_t* rdata = v + renditionStart;
 
@@ -755,7 +1064,8 @@ static bool decodeCELMPixels(const std::vector<uint8_t>& value, DecodedPixels& o
         compressionType == (uint32_t)RenditionCompressionType::DeepMapLZFSE) {
         DeepMap2Bitmap dm2; std::string dm2Err;
         if (!decodeDeepmapCELM(rdata, renditionLen, width, height, dm2, dm2Err)) { err = compressionName(compressionType) + ": " + dm2Err; return false; }
-        if (dm2.wide != (strcmp(pixFmt, "RGBW") == 0) || strcmp(pixFmt, "GA16") == 0) { err = "deepmap: unsupported pixelFormat"; return false; }
+        const int wideChannels = strcmp(pixFmt, "RGBW") == 0 ? 4 : strcmp(pixFmt, "GA16") == 0 ? 2 : 0;
+        if (dm2.wide != (wideChannels != 0) || (wideChannels != 0 && dm2.components != wideChannels)) { err = "deepmap: unsupported pixelFormat"; return false; }
         const int pixelBytes = dm2.components * (dm2.wide ? 2 : 1);
         size_t need = (size_t)dm2.width * dm2.height * pixelBytes;
         if (dm2.width == 0 || dm2.height == 0 || dm2.pixels.size() < need) { err = "deepmap2 size mismatch"; return false; }
@@ -889,18 +1199,19 @@ struct InternalLinkInfo {
     std::vector<std::pair<uint16_t,uint16_t>> linkedKey;
 };
 
-// Walks the TLV section (immediately after the 184-byte csiheader,
-// tvlLength bytes long) looking for a type-1010 (InternalLink) entry.
-// TLVEntry = {type:u32, length:u32, data[length bytes]}, byte-indexed --
-// confirmed against carfile-go's real, working parseTLVs, not assumed.
+// Walks the TLV list as CoreUI's -[CUIThemeRendition
+// _initalizeMetadataFromCSIData:version:] does: entries are u32 type,
+// u32 length, data. In catalogs from CoreUI 846 and earlier, type 1019 is
+// always 12 bytes, whatever its length field says.
 static InternalLinkInfo findInternalLinkTLV(const uint8_t* v, uint32_t tvlLength) {
     InternalLinkInfo info;
-    const uint8_t* tlvBase = v + 184;
+    const uint8_t* tlvBase = v + csiTlvStart(v); // caller checked the bounds
     size_t pos = 0;
     while (pos + 8 <= tvlLength) {
         uint32_t typ = le32(tlvBase + pos);
         uint32_t length = le32(tlvBase + pos + 4);
         size_t valueStart = pos + 8;
+        if (typ == 1019 && g_coreuiVersion <= 846) length = 12;
         if (valueStart + length > tvlLength) break;
         if (typ == 1010 && length >= 30) {
             const uint8_t* val = tlvBase + valueStart;
@@ -925,9 +1236,10 @@ static InternalLinkInfo findInternalLinkTLV(const uint8_t* v, uint32_t tvlLength
     return info;
 }
 
-// Every attribute in a candidate's full key must match what the linked-key
-// tokens want; an attribute the tokens don't mention is implicitly wanted
-// as 0. Ported from carfile-go's keyMatchesTokens.
+// An attribute the link does not name must be 0 in the target. CoreUI looks up
+// the exact key built in KEYFORMAT order (_CUIFillCARKeyArrayForRenditionKey2).
+// Difference: CoreUI drops link attributes that KEYFORMAT lacks, while this
+// finds no match for them (25 is handled by the caller).
 static bool keyMatchesTokens(const std::vector<std::pair<uint16_t,uint16_t>>& key,
                               const std::vector<std::pair<uint16_t,uint16_t>>& wantTokens) {
     std::map<uint16_t,uint16_t> want;
@@ -952,10 +1264,8 @@ static int findLinkedRendition(const std::vector<std::vector<std::pair<uint16_t,
     return match;
 }
 
-// Internal-link coordinates use Core Graphics' lower-left origin; our
-// pixel buffers use an upper-left origin, so the Y coordinate needs
-// flipping -- easy to get backwards, so this is copied exactly from
-// carfile-go's cropPixelRect rather than re-derived.
+// Link rectangles have a lower-left origin: the crop starts at row
+// height - (y + h), as in CoreUI's -[_CUIInternalLinkRendition unslicedImage].
 static bool cropPixelRect(const DecodedPixels& source, const InternalLinkInfo& rect, DecodedPixels& out, std::string& err) {
     if (rect.w == 0 || rect.h == 0) { err = "empty linked rectangle"; return false; }
     if (rect.x + rect.w > source.width) { err = "rectangle exceeds source width"; return false; }
@@ -1096,13 +1406,7 @@ int main(int argc, char** argv) {
                   << " value size=" << renditions[0].value.size() << "\n";
     }
 
-    // Full per-attribute key for every rendition (not just the
-    // identifier/scale/idiom we decode below) -- needed to resolve
-    // internal-link TLV entries (type 1010), which specify their target by
-    // a set of {attributeType, value} pairs that must match the target
-    // rendition's own full key. Structure and matching logic (including
-    // the "unmentioned attribute defaults to wanting 0" rule) ported from
-    // carfile-go's keyMatchesTokens/findLinkedRendition.
+    // Full key of every rendition, used to resolve internal links.
     std::vector<std::vector<std::pair<uint16_t,uint16_t>>> fullKeys(renditions.size());
     for (size_t i = 0; i < renditions.size(); i++) {
         auto& kv = renditions[i];
@@ -1112,6 +1416,33 @@ int main(int argc, char** argv) {
             fullKeys[i].push_back({(uint16_t)tokens[t], val});
         }
     }
+
+    if (named.count("CARHEADER")) {
+        const BOMPointer& hdr = g_blocks[named["CARHEADER"]];
+        if (hdr.length >= 8 && (size_t)hdr.address + 8 <= g_data.size()) g_coreuiVersion = le32(g_data.data() + hdr.address + 4);
+    }
+
+    // Appearance ID -> name, so that light/dark variants are identifiable.
+    std::map<uint16_t, std::string> appearanceNames;
+    if (named.count("APPEARANCEKEYS")) {
+        for (auto& kv : walkTree(named["APPEARANCEKEYS"])) {
+            if (kv.value.size() >= 2)
+                appearanceNames[le16(kv.value.data())] = std::string((const char*)kv.key.data(), strnlen((const char*)kv.key.data(), kv.key.size()));
+        }
+    }
+    std::vector<std::string> jsonColors, jsonGradients, jsonSizes, jsonRecords;
+    // Names for references in records. Layer and mesh assets may have no
+    // FACETKEYS entry, so fall back to the rendition's own name.
+    NameMap refNames = facetNames;
+    for (size_t t = 0; t < tokens.size(); t++) {
+        if (tokens[t] != 17) continue;
+        for (auto& r : renditions) {
+            if (r.key.size() < (t + 1) * 2 || r.value.size() < 168) continue;
+            const std::string name = boundedString(r.value.data() + 40, 128);
+            if (!name.empty() && name != kNoName) refNames.emplace(le16(r.key.data() + t * 2), name);
+        }
+    }
+    const std::string jsonPath = outDir + "/records.json";
 
     std::ofstream manifest(outDir + "/manifest.txt");
     manifest << "Index\tName\tOriginalFilename\tWidth\tHeight\tScale\tPixelFormat\tLayout\tCompression\tStatus\n";
@@ -1177,22 +1508,18 @@ int main(int argc, char** argv) {
         bool zeroFmt = (v[24]==0 && v[25]==0 && v[26]==0 && v[27]==0);
         layout = le16(v + 36);
         uint32_t tvlLength    = le32(v + 168);
-        // dbg.re names offset 172 "bitmapCount" and its Color-rendition
-        // offset formula implies it can affect layout, but our
-        // 184+tvlLength offset holds exactly (184+tvl+renditionLen ==
-        // valueSize) for every entry examined -- kept for visibility only,
-        // not used in the offset math below.
+        // Header: 180 bytes, then u32 renditionLength[bitmapCount], tvlLength bytes of
+        // TLVs, then the data (CoreUI's _initWithCSIHeader loaders).
         uint32_t bitmapCount  = le32(v + 172);
         uint32_t renditionLen = le32(v + 180);
 
-        // csimetadata.Name: 128 bytes at offset 40 (csiheader's 32-byte
-        // fixed prefix + modtime[4] + layout[2] + zero[2]) -- the original
-        // source filename, preserved regardless of how the pixel data
-        // ends up compressed. Confirmed against a real hex dump: a
-        // "label_args.png" entry decoded exactly at this offset.
+        // Name: 128 bytes at offset 40, as read by CoreUI's -[CUIThemeRendition
+        // _initWithCSIHeader:version:].
         csimetaName = std::string((const char*)(v + 40), strnlen((const char*)(v + 40), 128));
+        const bool placeholderName = csimetaName == kNoName;
+        if (placeholderName) csimetaName.clear(); // use the asset name
 
-        size_t renditionStart = 184 + tvlLength;
+        size_t renditionStart = csiTlvStart(v) + tvlLength;
 
         if (debugCount < 5) {
             std::cout << "DEBUG entry " << debugCount
@@ -1206,7 +1533,7 @@ int main(int argc, char** argv) {
                       << " tvlLength=" << tvlLength
                       << " renditionLen=" << renditionLen
                       << " renditionStart=" << renditionStart
-                      << " (184+tvl+renditionLen=" << (184 + tvlLength + renditionLen) << ")\n";
+                      << " (tlvStart+tvl+renditionLen=" << (renditionStart + renditionLen) << ")\n";
             debugCount++;
         }
 
@@ -1227,7 +1554,7 @@ int main(int argc, char** argv) {
             if (dot != std::string::npos && dot > 0 && s.size() - dot <= 5) return s.substr(0, dot);
             return s;
         };
-        std::string niceBase = !csimetaName.empty() ? sanitize(stripExt(csimetaName)) : (baseName + suffix);
+        std::string niceBase = !csimetaName.empty() ? sanitize(stripExt(csimetaName)) : sanitize(placeholderName ? baseName : baseName + suffix); // no scale suffix for data
 
         auto uniqueName = [&](const std::string& ext){
             std::string n = niceBase;
@@ -1236,6 +1563,64 @@ int main(int argc, char** argv) {
             c++;
             return outDir + "/" + full + "." + ext;
         };
+
+        // Key attributes that tell variants of one name apart.
+        auto variantKey = [&]() {
+        std::string key;
+        for (size_t t = 0; t < tokens.size(); t++) {
+            const uint16_t value = le16(kv.key.data() + t * 2);
+            const char* attr = tokens[t] == 7 ? "appearance" : tokens[t] == 12 ? "scale" : tokens[t] == 15 ? "idiom" :
+                               tokens[t] == 16 ? "subtype" : tokens[t] == 24 ? "displayGamut" : nullptr;
+            if (!attr || (value == 0 && tokens[t] != 7)) continue;
+            key += std::string(", \"") + attr + "\": " + std::to_string(value);
+            if (tokens[t] == 7 && appearanceNames.count(value)) key += ", \"appearanceName\": " + jsonString(appearanceNames[value]);
+        }
+            return key;
+        };
+
+        // The whole CSI value, for records that are not decoded.
+        auto saveRecord = [&]() {
+            std::string path = uniqueName("csi");
+            std::ofstream out(path, std::ios::binary);
+            out.write((const char*)v, (std::streamsize)kv.value.size());
+            return (bool)out;
+        };
+
+        // Layouts whose content is not pixels. Each class is the one CoreUI
+        // picks for the value.
+        {
+            std::string fields;
+            bool isRecord = true, ok = false;
+            switch (layout) {
+                case 1001: ok = externalLinkToJson(rdata, renditionLen, fields); break;
+                case 1002: case 1018: case 1019: case 1020: ok = layerStackToJson(v, tvlLength, refNames, fields); break;
+                case 1005: ok = nameContentToJson(v, tvlLength, fields); break;
+                case 1007: ok = textureToJson(rdata, renditionLen, refNames, fields); break;
+                case 1011: ok = modelAssetToJson(rdata, renditionLen, refNames, fields); break;
+                default: isRecord = false; break;
+            }
+            // Stubs: theme gradient and effect, thinning placeholder, model
+            // mesh and submesh, text style, and values CoreUI has no class for.
+            const bool stub = layout == 6 || layout == 7 || layout == 1006 || layout == 1012 ||
+                              layout == 1015 || layout == 1016 || layout > 1021;
+            if (ok) {
+                jsonRecords.push_back("{\"name\": " + jsonString(csimetaName.empty() ? baseName : csimetaName) + variantKey() +
+                                      ", \"layout\": " + jsonString(layoutName(layout)) + ", \"layoutID\": " + std::to_string(layout) + ", " + fields + "}");
+                // Keep any file data the record carries besides its TLVs.
+                if (renditionLen > 12 && memcmp(rdata, "DWAR", 4) == 0 && le32(rdata + 8) != 0 && !saveRecord()) skipEntry("file write failed");
+                else extractEntry(jsonPath);
+                continue;
+            }
+            if (stub || isRecord) {
+                const std::string why = stub ? "not decoded" : "unrecognised record";
+                if (saveRecord()) skipEntry("stub: " + layoutName(layout) + " " + why + " (saved as .csi)");
+                else skipEntry("file write failed");
+                continue;
+            }
+            // CoreUI's texture images hold one CELM block per mip level. Only
+            // the first is decoded below; keep the record for the others.
+            if (layout == 1008 && le32(v + 172) > 1 && !saveRecord()) skipEntry("file write failed");
+        }
 
         if (layout == (uint16_t)RenditionLayoutType::InternalReference) {
             InternalLinkInfo link = findInternalLinkTLV(v, tvlLength);
@@ -1324,7 +1709,12 @@ int main(int argc, char** argv) {
                 byteCount = got;
             }
             // Prefer the original extension (niceBase has it stripped).
+            // TLV 1005: u32 length, u32 0, identifier (read at offset 8, as
+            // CoreUI's -[CUIThemeRendition _initalizeMetadataFromCSIData:version:]).
             std::string dataExt = "dat";
+            size_t utiLen = 0;
+            const uint8_t* uti = findTlv(v, tvlLength, 1005, utiLen);
+            if (uti && utiLen > 8 && le32(uti + 4) == 0) dataExt = extensionForUti(boundedString(uti + 8, utiLen - 8));
             if (strcmp(pixFmt, "JPEG") == 0) dataExt = "jpg";
             else if (strcmp(pixFmt, "HEIF") == 0) dataExt = "heic";
             else if (strcmp(pixFmt, "PDF ") == 0) dataExt = "pdf";
@@ -1339,8 +1729,24 @@ int main(int argc, char** argv) {
             if (out) extractEntry(outPath);
             else skipEntry("file write failed");
         }
-        else if (zeroFmt && layout == (uint16_t)RenditionLayoutType::Color) {
-            skipEntry("color rendition (not extracted as image)");
+        else if (zeroFmt && (layout == (uint16_t)RenditionLayoutType::Color ||
+                             layout == (uint16_t)RenditionLayoutType::NamedGradient ||
+                             layout == (uint16_t)RenditionLayoutType::MultisizeImageSet)) {
+            std::string fields;
+            std::vector<std::string>* list;
+            bool ok;
+            if (layout == (uint16_t)RenditionLayoutType::Color) {
+                list = &jsonColors; ok = colorToJson(rdata, renditionLen, fields);
+            } else if (layout == (uint16_t)RenditionLayoutType::NamedGradient) {
+                list = &jsonGradients; ok = gradientToJson(rdata, renditionLen, fields);
+            } else {
+                list = &jsonSizes; ok = multisizeToJson(rdata, renditionLen, fields);
+            }
+            if (!ok) { skipEntry(layoutName(layout) + ": unrecognised record"); continue; }
+
+            const std::string key = variantKey();
+            list->push_back("{\"name\": " + jsonString(csimetaName.empty() ? baseName : csimetaName) + key + ", " + fields + "}");
+            extractEntry(jsonPath);
         }
         else if (zeroFmt) {
             // pixelFormat==0 but layout isn't Color -- this is a genuinely
@@ -1355,14 +1761,9 @@ int main(int argc, char** argv) {
         }
         else {
             if (renditionLen < 16) { skipEntry("short CELM"); continue; }
-            // CUIThemePixelRendition per dbg.re's CoreUI disassembly:
-            //   tag(4) + flags(4) + compressionType(4) + rawDataLength(4) + rawData[]
-            // "flags" (offset 4) is a bitfield (bit 1 = vector-sourced
-            // asset), not a version number. Whether rawData is
-            // KCBC-chunked depends on compressionType, not flags: only
-            // LZVN(3) and LZFSE(4) are chunked; everything else
-            // (uncompressed, zip, ...) is one contiguous blob of
-            // rawDataLength bytes.
+            // CELM header: tag, u32 flags, u32 compressionType, u32 length, data. Flags
+            // bit 0 means KCBC chunks (CoreUI's -[_CSIRenditionBlockData
+            // expandCSIBitmapData:fromSlice:makeReadOnly:]).
             uint32_t flags = le32(rdata + 4);
             uint32_t compressionType = le32(rdata + 8);
             uint32_t rawLenField = le32(rdata + 12);
@@ -1482,12 +1883,7 @@ int main(int argc, char** argv) {
 
             if (compressionType == (uint32_t)RenditionCompressionType::DeepMap2 ||
                 compressionType == (uint32_t)RenditionCompressionType::DeepMapLZFSE) {
-                // Deepmap2 produces its own tightly-packed bitmap directly
-                // (ported from carfile-go's codec/deepmap2 -- see
-                // deepmap2_decode.cpp/.h) -- it doesn't go through the
-                // stride/padding reconstruction below at all, since there's
-                // no padding to reconstruct: the decoder already emits
-                // exact rows.
+                // Deepmap and Deepmap2 decode to tightly packed rows (deepmap2_decode.cpp).
                 DeepMap2Bitmap dm2;
                 std::string dm2Err;
                 if (!decodeDeepmapCELM(rdata, renditionLen, width, height, dm2, dm2Err)) {
@@ -1556,12 +1952,8 @@ int main(int argc, char** argv) {
 
             if (width == 0 || height == 0) { skipEntry("bad pixel data"); continue; }
 
-            // Apple's raw pixel rows aren't always tightly packed -- there
-            // can be a few bytes of padding at the end of every row.
-            // Derive the real stride from how much bigger the actual
-            // buffer is than a tightly-packed image would be, and spread
-            // that difference evenly across all rows (confirmed necessary
-            // by decode_rgb.go's identical "offset" calculation).
+            // Rows may be padded. Unverified heuristic: the stride is inferred from how
+            // much longer the data is than a tightly packed image.
             auto unpackRows = [&](int bppLocal) -> std::pair<size_t,bool> {
                 size_t tight = (size_t)width * height * bppLocal;
                 size_t stride;
@@ -1586,8 +1978,8 @@ int main(int argc, char** argv) {
                     const uint8_t* row = px + (size_t)y * stride;
                     uint8_t* out = rgba.data() + (size_t)y * width * 4;
                     for (uint32_t x = 0; x < width; x++) {
-                        // Confirmed via reference implementation's BGRA wrapper:
-                        // raw byte order per pixel is B,G,R,A despite the "ARGB" tag name.
+                        // Stored byte order is B,G,R,A: CoreUI creates these images with 32-bit
+                        // little-endian, alpha-first bitmap flags.
                         uint8_t b = row[x*4+0], g = row[x*4+1], r = row[x*4+2], a = row[x*4+3];
                         out[x*4+0] = r; out[x*4+1] = g; out[x*4+2] = b; out[x*4+3] = a;
                     }
@@ -1613,6 +2005,22 @@ int main(int argc, char** argv) {
     }
 
     manifest.close();
+
+    if (!jsonColors.empty() || !jsonGradients.empty() || !jsonSizes.empty() || !jsonRecords.empty()) {
+        std::ofstream json(jsonPath, std::ios::binary);
+        auto section = [&](const char* title, const std::vector<std::string>& items, bool last) {
+            json << "  \"" << title << "\": [";
+            for (size_t i = 0; i < items.size(); i++) json << (i ? ",\n    " : "\n    ") << items[i];
+            json << (items.empty() ? "]" : "\n  ]") << (last ? "\n" : ",\n");
+        };
+        json << "{\n";
+        section("colors", jsonColors, false);
+        section("gradients", jsonGradients, false);
+        section("multisizeImageSets", jsonSizes, false);
+        section("records", jsonRecords, true);
+        json << "}\n";
+        if (!json) { std::cerr << "failed to write " << jsonPath << "\n"; return 1; }
+    }
     std::cout << "\nManifest written to " << outDir << "/manifest.txt (all " << renditions.size() << " entries)\n";
     std::cout << "Extracted: " << extracted << "   Skipped: " << skipped << "\n";
     if (!skipReasons.empty()) {

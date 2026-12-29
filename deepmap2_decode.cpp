@@ -1,14 +1,33 @@
 // deepmap2_decode.cpp
 //
-// Port of carfile-go's codec/deepmap2 package (github.com/devcxm/carfile-go,
-// MIT license) to C++. Translated as literally as possible from the real Go
-// source rather than reimplemented from a description, specifically to
-// avoid the kind of "prose interpretation" bugs that bit us twice already
-// this session (KCBC chunk counting, InternalReference). Where the Go code
-// explicitly widens to int32 before truncating back to int16, this port
-// does the same -- Go guarantees wraparound on signed overflow, C++ does
-// not (it's undefined behavior), so preserving that widen-then-truncate
-// pattern exactly is what keeps the arithmetic well-defined here too.
+// Decoders for deepmap (CELM type 10) and deepmap2 (type 11).
+//
+// Behaviour was compared with Apple's vImage (vImageDeepmap2Decode,
+// vImageDeepmapDecode) run in an x86_64 emulator; containers and KCBC
+// chunking follow CoreUI. Signed 16-bit arithmetic is widened to int32 and
+// truncated, so that wraparound is well defined.
+//
+// Attribution (required by its license, not evidence of Apple's behaviour):
+// parts of the deepmap and deepmap2 code started as a C++ port of
+// github.com/devcxm/carfile-go, MIT License, Copyright (c) 2026 devcxm.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 
 #include "deepmap2_decode.h"
 #include <cstring>
@@ -154,9 +173,24 @@ bool decodeDeepmap2DefaultPixels(const std::vector<uint8_t>& src, int width, int
             }
         }
         unpredictDeepmapRow(current, previous, predictors[row]);
+        // Residual units are taken as 1/512 for wide formats; values are
+        // clamped to 0..1, the range a PNG can hold.
+        auto scale = [](int v) -> uint16_t {
+            if (v <= 0) return 0;
+            if (v >= 512) return 65535;
+            return (uint16_t)((v * 65535 + 256) / 512);
+        };
         for (int column = 0; column < width; column++) {
             int source = column * 3;
             size_t dest = ((size_t)row * width + column) * components * (wide ? 2 : 1);
+            if (components == 2 && wide) {
+                const uint16_t px[2] = { scale(current[source]), (uint16_t)(alpha[(size_t)row * width + column] * 257) };
+                for (int i = 0; i < 2; i++) {
+                    pixelsOut[dest + i * 2] = (uint8_t)px[i];
+                    pixelsOut[dest + i * 2 + 1] = (uint8_t)(px[i] >> 8);
+                }
+                continue;
+            }
             if (components == 2) {
                 pixelsOut[dest] = (uint8_t)current[source];
                 pixelsOut[dest + 1] = alpha[(size_t)row * width + column];
@@ -170,14 +204,7 @@ bool decodeDeepmap2DefaultPixels(const std::vector<uint8_t>& src, int width, int
             int16_t blue = (int16_t)((int32_t)temporary - (int32_t)co / 2);
             int16_t red = (int16_t)((int32_t)blue + (int32_t)co);
             if (wide) {
-                // Residual units are taken as 1/512 (carfile-go). Values are
-                // clamped to 0..1, the range a PNG can hold. Output is R,G,B,A, with
-                // "red" and "blue" named as in the 8-bit path below.
-                auto scale = [](int v) -> uint16_t {
-                    if (v <= 0) return 0;
-                    if (v >= 512) return 65535;
-                    return (uint16_t)((v * 65535 + 256) / 512);
-                };
+                // Output is R,G,B,A, with "red" and "blue" named as below.
                 const uint16_t px[4] = { scale(red), scale(green), scale(blue),
                                          (uint16_t)(alpha[(size_t)row * width + column] * 257) };
                 for (int i = 0; i < 4; i++) {
@@ -237,11 +264,12 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
 
     if (srcLen < 28) { err = "Deepmap2 payload is truncated"; return false; }
     uint32_t outerVersion = (uint32_t)src[0] | ((uint32_t)src[1]<<8) | ((uint32_t)src[2]<<16) | ((uint32_t)src[3]<<24);
-    // outerEncoding at [4:8] is read by the Go code only for the error
+    // outerEncoding at [4:8] is only used here for the error
     // message on an unsupported method -- not otherwise used.
     uint64_t outerLength = 0;
     for (int i = 0; i < 8; i++) outerLength |= (uint64_t)src[8 + i] << (8 * i);
-    if (outerVersion != 1) { err = "unsupported Deepmap2 container version"; return false; }
+    // CoreUI accepts container versions 0 and 1.
+    if (outerVersion > 1) { err = "unsupported Deepmap2 container version"; return false; }
     if (outerLength > (uint64_t)(srcLen - 16)) { err = "Deepmap2 container length exceeds payload"; return false; }
     size_t containerEnd = 16 + (size_t)outerLength;
     if (memcmp(src + 16, "dmp2", 4) != 0) { err = "invalid Deepmap2 magic"; return false; }
@@ -250,9 +278,9 @@ bool deepmap2Decode(const uint8_t* src, size_t srcLen, DeepMap2Bitmap& result, s
     uint8_t blobVersion = src[21];
     result.components = src[23];
     result.wide = false;
-    if (src[23] == 20) { // wide RGBA (vImage has no palette method for it)
+    if (src[23] == 18 || src[23] == 20) { // wide gray+alpha, wide RGBA
         if (method == 4) { err = "dmp2 wide pixel format: no palette method"; return false; }
-        result.components = 4;
+        result.components = src[23] == 18 ? 2 : 4;
         result.wide = true;
     }
     // Raw (1) has a 12-byte blob header; the others have at least 16.
